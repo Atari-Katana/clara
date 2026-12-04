@@ -445,6 +445,7 @@ impl CoVeVerifier {
                         };
 
                         if post_ok {
+                            draft_rejected = true;
                             final_answer = revised;
                         } else {
                             draft_rejected = true;

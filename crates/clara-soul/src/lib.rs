@@ -2,9 +2,11 @@
 
 pub mod adapter;
 pub mod beacons;
+pub mod bench;
 pub mod codec;
 pub mod config;
 pub mod coordinator;
+pub mod diagnostics;
 pub mod embeddings;
 pub mod library;
 pub mod memory;
