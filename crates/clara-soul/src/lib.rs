@@ -3,6 +3,7 @@
 pub mod codec;
 pub mod config;
 pub mod embeddings;
+pub mod library;
 pub mod memory;
 pub mod retrieval;
 pub mod storage;
