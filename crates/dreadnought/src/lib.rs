@@ -5,3 +5,5 @@ pub mod kv;
 pub mod model;
 pub mod rng;
 pub mod sampler;
+#[cfg(feature = "dreadnought-sglang-core")]
+pub mod serving;
