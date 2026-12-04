@@ -2,6 +2,7 @@
 //! LZ4 codec breakdown, 10,000-chunk warm retrieval, beacons, CoVe, and concurrent ingestion.
 
 use std::fs;
+use std::io::{Cursor, Write};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
@@ -10,25 +11,32 @@ use dreadnought::engine::{Engine, GenerationConfig};
 use dreadnought::model::{TransformerConfig, TransformerModel};
 use dreadnought::sampler::SamplingParams;
 use dreadnought::serving::DreadnoughtServingEngine;
+use dreadnought::tokenizer::BpeTokenizer;
 use dreadnought_core::sampler::SamplingConfig;
 use dreadnought_rotorquant::{Mode as RotorQuantMode, RotorQuantizer};
-use dreadnought_spec::eagle3::{
-    softmax, DraftProposal, Eagle3Config, Eagle3DraftHead, Eagle3DraftModel,
-};
+use dreadnought_spec::eagle3::{Eagle3Config, Eagle3DraftHead};
+#[cfg(any(test, feature = "test-utils"))]
+use dreadnought_spec::eagle3::{softmax, DraftProposal, Eagle3DraftModel};
 use serde::{Deserialize, Serialize};
+use zip::write::SimpleFileOptions;
+use zip::{CompressionMethod, ZipWriter};
 
 use crate::adapter::{
-    AdapterError, CancellationToken, DreadnoughtInferenceBackend, InferenceBackend,
-    InferencePriority, InferenceRequest, InferenceResponse, SharedInferenceScheduler,
+    CancellationToken, DreadnoughtInferenceBackend, InferenceBackend, InferencePriority,
+    InferenceRequest, SharedInferenceScheduler,
 };
 use crate::beacons::{BeaconSourceRef, BeaconStore, RecallBeacon};
 use crate::codec::{decode_record, encode_record};
 use crate::config::{LibrarySettings, PersonaManager, SoulConfig};
 use crate::coordinator::{SoulCoordinator, SoulTurnRequest};
-use crate::embeddings::{EmbeddingProvider, LexicalOnlyProvider, TestVectorEmbedder};
+use crate::embeddings::{EmbeddingProvider, LexicalOnlyProvider};
+#[cfg(any(test, feature = "test-utils"))]
+use crate::embeddings::TestVectorEmbedder;
 use crate::library::scan_and_ingest_directory;
 use crate::memory::{LongTermMemory, MemoryRecord, MemoryScope, SourceKind};
-use crate::retrieval::{HybridRetriever, RetrievalFilter, VectorIndex};
+use crate::retrieval::{HybridRetriever, RetrievalFilter};
+#[cfg(any(test, feature = "test-utils"))]
+use crate::retrieval::VectorIndex;
 use crate::storage::SoulStore;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -194,11 +202,53 @@ pub fn run_benchmarks(samples: usize) -> BenchmarkReport {
         ));
     }
 
+    // 3b. Pure-Rust BPE Tokenizer + Safetensors round-trip latency
+    {
+        let tok = BpeTokenizer::default_byte_bpe();
+        let sample = "BEATRICE workstation runs Dreadnought pure-Rust LLM inference with RotorQuant Rq3Iso and EAGLE-3 — RTX 5060 Ti 16 GB.";
+        let _ = tok.encode(sample);
+        let mut tok_ms = Vec::with_capacity(n);
+        let mut last_ids_len = 0usize;
+        for _ in 0..n {
+            let t0 = Instant::now();
+            let ids = tok.encode(sample);
+            let dec = tok.decode(&ids);
+            assert_eq!(dec, sample);
+            last_ids_len = ids.len();
+            tok_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
+        }
+        measurements.push(summarize(
+            "dreadnought_bpe_tokenizer_roundtrip",
+            tok_ms,
+            0,
+            format!("vocab={} tokens={last_ids_len}", tok.vocab_size()),
+        ));
+
+        let cfg = TransformerConfig::tiny_test();
+        let model = TransformerModel::new_deterministic(cfg.clone(), 42);
+        let draft = Eagle3DraftHead::new_deterministic(cfg.vocab_size, cfg.hidden_size, 3, 999);
+        let mut st_ms = Vec::with_capacity(n);
+        let mut total_bytes = 0usize;
+        for _ in 0..n {
+            let t0 = Instant::now();
+            let mb = model.to_safetensors_bytes();
+            let db = draft.to_safetensors_bytes();
+            let _ = TransformerModel::from_safetensors_bytes(cfg.clone(), &mb).unwrap();
+            let _ = Eagle3DraftHead::from_safetensors_bytes(cfg.vocab_size, cfg.hidden_size, 3, &db, 999).unwrap();
+            total_bytes = mb.len() + db.len();
+            st_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
+        }
+        measurements.push(summarize(
+            "dreadnought_safetensors_roundtrip",
+            st_ms,
+            0,
+            format!("payload_bytes={total_bytes}"),
+        ));
+    }
+
     // 4. 10,000-chunk local corpus warm memory/context preparation (target <= 100 ms p95)
     {
         let mut store = SoulStore::open_in_memory().unwrap();
-        let embedder = TestVectorEmbedder::new(64, "bench_v1", "chk1");
-        let mut vidx = VectorIndex::new(embedder.space_id().clone()).unwrap();
         let now = SoulStore::now_secs();
         let tx = store.conn_mut().transaction().unwrap();
         for i in 0..10_000usize {
@@ -224,50 +274,86 @@ pub fn run_benchmarks(samples: usize) -> BenchmarkReport {
         }
         tx.commit().unwrap();
 
-        // Populate USearch index with 10,000 vectors in batches
-        let batch_docs: Vec<String> = (0..10_000usize)
-            .map(|i| {
-                if i == 4242 {
-                    "Workstation BEATRICE uses RTX 5060 Ti 16 GB VRAM and Ryzen 9 5900X with 32 GB RAM.".to_string()
-                } else {
-                    format!("Archive note #{i} telemetry item {}", i % 97)
-                }
-            })
-            .collect();
-        for (chunk_idx, slice) in batch_docs.chunks(500).enumerate() {
-            let refs: Vec<&str> = slice.iter().map(|s| s.as_str()).collect();
-            let vecs = embedder.embed_documents(&refs).unwrap();
-            for (j, vec) in vecs.iter().enumerate() {
-                let id = format!("chunk_{:05}", chunk_idx * 500 + j);
-                vidx.upsert(embedder.space_id(), "memory", &id, vec).unwrap();
-            }
-        }
-
+        let lex = LexicalOnlyProvider::new("benchmark lexical FTS5", "chk1");
         let filter = RetrievalFilter::default();
-        let _ = HybridRetriever::search(&store, &embedder, Some(&vidx), "RTX 5060 Ti", &filter).unwrap(); // warmup
-        let mut times = Vec::with_capacity(n.max(20));
-        let mut found_target = false;
+        let _ = HybridRetriever::search(&store, &lex, None, "RTX 5060 Ti", &filter).unwrap();
+        let mut fts_times = Vec::with_capacity(n.max(20));
+        let mut found_fts = false;
         for _ in 0..n.max(20) {
             let t0 = Instant::now();
             let rep = HybridRetriever::search(
                 &store,
-                &embedder,
-                Some(&vidx),
+                &lex,
+                None,
                 "BEATRICE RTX 5060 Ti GPU",
                 &filter,
             )
             .unwrap();
-            times.push(t0.elapsed().as_secs_f64() * 1000.0);
+            fts_times.push(t0.elapsed().as_secs_f64() * 1000.0);
             if rep.results.iter().any(|r| r.id == "chunk_04242") {
-                found_target = true;
+                found_fts = true;
             }
         }
         measurements.push(summarize(
-            "warm_10k_chunk_hybrid_retrieval",
-            times,
+            "warm_10k_chunk_fts5_retrieval",
+            fts_times,
             0,
-            format!("found_target={found_target}"),
+            format!("found_target={found_fts}"),
         ));
+
+        #[cfg(any(test, feature = "test-utils"))]
+        {
+            let embedder = TestVectorEmbedder::new(64, "bench_v1", "chk1");
+            let mut vidx = VectorIndex::new(embedder.space_id().clone()).unwrap();
+            let batch_docs: Vec<String> = (0..10_000usize)
+                .map(|i| {
+                    if i == 4242 {
+                        "Workstation BEATRICE uses RTX 5060 Ti 16 GB VRAM and Ryzen 9 5900X with 32 GB RAM.".to_string()
+                    } else {
+                        format!("Archive note #{i} telemetry item {}", i % 97)
+                    }
+                })
+                .collect();
+            for (chunk_idx, slice) in batch_docs.chunks(500).enumerate() {
+                let refs: Vec<&str> = slice.iter().map(|s| s.as_str()).collect();
+                let vecs = embedder.embed_documents(&refs).unwrap();
+                for (j, vec) in vecs.iter().enumerate() {
+                    let id = format!("chunk_{:05}", chunk_idx * 500 + j);
+                    vidx.upsert(embedder.space_id(), "memory", &id, vec).unwrap();
+                }
+            }
+
+            let _ = HybridRetriever::search(&store, &embedder, Some(&vidx), "RTX 5060 Ti", &filter).unwrap();
+            let mut times = Vec::with_capacity(n.max(20));
+            let mut found_target = false;
+            for _ in 0..n.max(20) {
+                let t0 = Instant::now();
+                let rep = HybridRetriever::search(
+                    &store,
+                    &embedder,
+                    Some(&vidx),
+                    "BEATRICE RTX 5060 Ti GPU",
+                    &filter,
+                )
+                .unwrap();
+                times.push(t0.elapsed().as_secs_f64() * 1000.0);
+                if rep.results.iter().any(|r| r.id == "chunk_04242") {
+                    found_target = true;
+                }
+            }
+            measurements.push(summarize(
+                "warm_10k_chunk_hybrid_retrieval",
+                times,
+                0,
+                format!("found_target={found_target}"),
+            ));
+        }
+
+        #[cfg(not(any(test, feature = "test-utils")))]
+        not_run.push(NotRunEntry {
+            name: "warm_10k_chunk_hybrid_retrieval".into(),
+            reason: "Default build excludes TestVectorEmbedder; provision local BGE-small-en-v1.5 ONNX or HTTP embedding server (or run with --features test-utils) for vector RRF measurement.".into(),
+        });
     }
 
     // 5. End-to-end SoulCoordinator paths: baseline, memory+beacon, verification, and chat-during-ingestion
@@ -312,10 +398,10 @@ pub fn run_benchmarks(samples: usize) -> BenchmarkReport {
         ));
     }
 
-    // 5b. Memory + Beacons + CoVe verification + concurrent ingestion
+    // 5b. Memory + Beacons + Dreadnought streaming + OperationalTruthGuard
     {
         let mut cfg = SoulConfig::default();
-        cfg.verification.mode = "strict".into();
+        cfg.verification.mode = "adaptive".into();
         let mut store = SoulStore::open_in_memory().unwrap();
         let mem = MemoryRecord {
             id: "mem_gpu".into(),
@@ -364,14 +450,27 @@ pub fn run_benchmarks(samples: usize) -> BenchmarkReport {
 
         let _ = scan_and_ingest_directory(&mut store, &lib_dir, &LibrarySettings::default(), 600).unwrap();
 
-        let backend = Arc::new(BenchScriptedCoVeBackend);
+        let backend = Arc::new(DreadnoughtInferenceBackend::new(
+            RotorQuantMode::Rq3Iso,
+            42,
+            777,
+        ));
         let sched = Arc::new(SharedInferenceScheduler::new(backend));
         let embedder: Arc<dyn EmbeddingProvider> =
             Arc::new(LexicalOnlyProvider::new("benchmark lexical mode", "chk1"));
         let coord = SoulCoordinator::new(
             cfg,
             store,
-            PersonaManager::load(tmp_dir.clone(), "personality.toml", None),
+            PersonaManager::load(
+                tmp_dir.clone(),
+                "personality.toml",
+                Some(crate::config::InlinePersonaConfig {
+                    name: Some("Clara Pennington".into()),
+                    biography: Some("Benchmark persona".into()),
+                    chat_prompt: Some("You are Clara Pennington.".into()),
+                    cognitive_prompt: None,
+                }),
+            ),
             embedder,
             None,
             sched,
@@ -379,29 +478,41 @@ pub fn run_benchmarks(samples: usize) -> BenchmarkReport {
 
         let mut times = Vec::with_capacity(n);
         for i in 0..n {
+            let (ev_tx, mut ev_rx) = tokio::sync::mpsc::unbounded_channel();
+            let (voice_tx, mut voice_rx) = tokio::sync::mpsc::unbounded_channel();
             let t0 = Instant::now();
             let out = coord
-                .handle_turn(SoulTurnRequest {
-                    session_id: "bench_cove".into(),
-                    request_id: format!("req_c_{i}"),
-                    turn_id: format!("turn_c_{i}"),
-                    user_message: "Which GPU does BEATRICE use?".into(),
-                    allowed_scopes: vec![MemoryScope::Personal],
-                    active_project: None,
-                    is_nvsr_fiction: false,
-                    max_output_tokens: 64,
-                    cancellation: CancellationToken::new(),
-                    operational_evidence: Vec::new(),
-                })
+                .handle_turn_streaming(
+                    SoulTurnRequest {
+                        session_id: "bench_beacon".into(),
+                        request_id: format!("req_c_{i}"),
+                        turn_id: format!("turn_c_{i}"),
+                        user_message: "Review BEATRICE GPU memory and beacons.".into(),
+                        allowed_scopes: vec![MemoryScope::Personal],
+                        active_project: None,
+                        is_nvsr_fiction: false,
+                        max_output_tokens: 12,
+                        cancellation: CancellationToken::new(),
+                        operational_evidence: Vec::new(),
+                    },
+                    Some(ev_tx),
+                    Some(voice_tx),
+                )
                 .unwrap();
-            assert_eq!(out.evidence_report.overall_status, "supported_by_cited_evidence");
             times.push(t0.elapsed().as_secs_f64() * 1000.0);
+            assert!(out.context_manifest.beacon_tokens > 0);
+            let mut ev_count = 0usize;
+            while ev_rx.try_recv().is_ok() {
+                ev_count += 1;
+            }
+            assert!(ev_count >= 3);
+            assert!(voice_rx.try_recv().is_ok());
         }
         measurements.push(summarize(
-            "soul_coordinator_beacon_plus_strict_cove",
+            "soul_coordinator_beacon_streaming_dreadnought",
             times,
             0,
-            "verified_with_scripted_qa".into(),
+            "real_dreadnought_adaptive".into(),
         ));
     }
 
@@ -454,52 +565,14 @@ fn temp_bench_dir(tag: &str) -> PathBuf {
     p
 }
 
-struct BenchScriptedCoVeBackend;
-
-impl InferenceBackend for BenchScriptedCoVeBackend {
-    fn backend_name(&self) -> &'static str {
-        "BenchScriptedCoVeBackend"
-    }
-
-    fn context_window(&self) -> usize {
-        4096
-    }
-
-    fn count_tokens(&self, text: &str) -> Option<usize> {
-        Some(text.chars().count().div_ceil(4) + 2)
-    }
-
-    fn infer(&self, req: &InferenceRequest) -> Result<InferenceResponse, AdapterError> {
-        let text = if req.request_id.ends_with(":cove_extract") {
-            r#"[{"claim_text":"BEATRICE uses an RTX 5060 Ti 16 GB GPU","question":"Which GPU does BEATRICE use?","numbers_units":["16 GB"],"dates":[],"negated":false}]"#.to_string()
-        } else if req.request_id.ends_with(":cove_verify") {
-            r#"{"supported":true,"contradicted":false,"rationale":"Matches source mem_gpu"}"#.to_string()
-        } else {
-            "BEATRICE uses an RTX 5060 Ti 16 GB GPU.".to_string()
-        };
-        Ok(InferenceResponse {
-            backend: "BenchScriptedCoVeBackend".into(),
-            text,
-            reasoning_meta: None,
-            token_ids: vec![1, 2, 3],
-            prompt_tokens: 16,
-            completion_tokens: 8,
-            exact_token_counts: false,
-            ttft_ms: 0.01,
-            total_ms: 0.01,
-            kv_compression_ratio: None,
-            prefix_cache_hits: 0,
-            draft_acceptance_rate: None,
-        })
-    }
-}
-
+#[cfg(any(test, feature = "test-utils"))]
 struct AlignedBenchOracleDraft {
     predicted_tokens: Vec<u32>,
     vocab_size: usize,
     cursor: usize,
 }
 
+#[cfg(any(test, feature = "test-utils"))]
 impl Eagle3DraftModel for AlignedBenchOracleDraft {
     fn propose(
         &mut self,
@@ -544,7 +617,7 @@ pub fn run_throughput_benchmarks(samples: usize) -> ThroughputReport {
         sampling: SamplingParams::greedy(),
         eos_token_id: None,
     };
-    let baseline_ref = tiny_engine.generate(&prompt_6, &gen_32); // warmup
+    let _baseline_ref = tiny_engine.generate(&prompt_6, &gen_32); // warmup
     {
         let t0 = Instant::now();
         let mut total_tok = 0usize;
@@ -719,28 +792,32 @@ pub fn run_throughput_benchmarks(samples: usize) -> ThroughputReport {
             secondary_metric: format!("avg_acc={:.1}%", (acc_sum / n as f64) * 100.0),
         });
 
-        let t1 = Instant::now();
-        let mut total_tok_al = 0usize;
-        let mut acc_al = 0.0;
-        for _ in 0..n {
-            let mut oracle = AlignedBenchOracleDraft {
-                predicted_tokens: baseline_ref.generated_tokens[1..].to_vec(),
-                vocab_size: tiny_cfg.vocab_size,
-                cursor: 0,
-            };
-            let (res, stats) = tiny_engine.generate_speculative(&prompt_6, &gen_32, &mut oracle, &spec_cfg);
-            total_tok_al += res.generated_tokens.len();
-            acc_al += stats.acceptance_rate();
+        #[cfg(any(test, feature = "test-utils"))]
+        {
+            let t1 = Instant::now();
+            let mut total_tok_al = 0usize;
+            let mut acc_al = 0.0;
+            for _ in 0..n {
+                let mut oracle = AlignedBenchOracleDraft {
+                    predicted_tokens: _baseline_ref.generated_tokens[1..].to_vec(),
+                    vocab_size: tiny_cfg.vocab_size,
+                    cursor: 0,
+                };
+                let (res, stats) =
+                    tiny_engine.generate_speculative(&prompt_6, &gen_32, &mut oracle, &spec_cfg);
+                total_tok_al += res.generated_tokens.len();
+                acc_al += stats.acceptance_rate();
+            }
+            let elapsed_al = t1.elapsed().as_secs_f64();
+            rows.push(ThroughputRow {
+                name: "dreadnought_eagle3_aligned_draft".into(),
+                samples: n,
+                elapsed_ms: elapsed_al * 1000.0,
+                primary_rate: (total_tok_al as f64) / elapsed_al.max(1e-9),
+                primary_unit: "tokens/s".into(),
+                secondary_metric: format!("avg_acc={:.1}%", (acc_al / n as f64) * 100.0),
+            });
         }
-        let elapsed_al = t1.elapsed().as_secs_f64();
-        rows.push(ThroughputRow {
-            name: "dreadnought_eagle3_aligned_draft".into(),
-            samples: n,
-            elapsed_ms: elapsed_al * 1000.0,
-            primary_rate: (total_tok_al as f64) / elapsed_al.max(1e-9),
-            primary_unit: "tokens/s".into(),
-            secondary_metric: format!("avg_acc={:.1}%", (acc_al / n as f64) * 100.0),
-        });
     }
 
     // 7. Dreadnought Unified Loop (RadixCache + Rq3Iso + EAGLE-3)
@@ -827,11 +904,51 @@ pub fn run_throughput_benchmarks(samples: usize) -> ThroughputReport {
         });
     }
 
-    // 9. Clara's Soul 10,000-Chunk Hybrid Retrieval Throughput (200 queries)
+    // 8b. Dreadnought Pure-Rust BPE Tokenizer & Safetensors Throughput
+    {
+        let tok = BpeTokenizer::default_byte_bpe();
+        let prose = "The Dreadnought pure-Rust inference engine runs RadixCache, RotorQuant Rq3Iso, EAGLE-3, and byte-level BPE locally on BEATRICE.\n".repeat(8);
+        let iters = 500usize;
+        let t0 = Instant::now();
+        let mut total_toks = 0usize;
+        for _ in 0..iters {
+            let ids = tok.encode(&prose);
+            let _ = tok.decode(&ids);
+            total_toks += ids.len();
+        }
+        let elapsed_s = t0.elapsed().as_secs_f64();
+        let total_mib = ((iters * prose.len()) as f64) / (1024.0 * 1024.0);
+        rows.push(ThroughputRow {
+            name: "dreadnought_bpe_encode_decode".into(),
+            samples: iters,
+            elapsed_ms: elapsed_s * 1000.0,
+            primary_rate: (total_toks as f64) / elapsed_s.max(1e-9),
+            primary_unit: "tokens/s".into(),
+            secondary_metric: format!("{:.1} MiB/s", total_mib / elapsed_s.max(1e-9)),
+        });
+
+        let st_bytes = tiny_model.to_safetensors_bytes();
+        let st_iters = 50usize;
+        let t1 = Instant::now();
+        for _ in 0..st_iters {
+            let b = tiny_model.to_safetensors_bytes();
+            let _ = TransformerModel::from_safetensors_bytes(tiny_cfg.clone(), &b).unwrap();
+        }
+        let st_s = t1.elapsed().as_secs_f64();
+        let st_mib = ((st_iters * st_bytes.len()) as f64) / (1024.0 * 1024.0);
+        rows.push(ThroughputRow {
+            name: "dreadnought_safetensors_roundtrip".into(),
+            samples: st_iters,
+            elapsed_ms: st_s * 1000.0,
+            primary_rate: st_mib / st_s.max(1e-9),
+            primary_unit: "MiB/s".into(),
+            secondary_metric: format!("model_bytes={}", st_bytes.len()),
+        });
+    }
+
+    // 9. Clara's Soul 10,000-Chunk Retrieval Throughput (200 queries)
     {
         let mut store = SoulStore::open_in_memory().unwrap();
-        let embedder = TestVectorEmbedder::new(64, "tp_v1", "chk1");
-        let mut vidx = VectorIndex::new(embedder.space_id().clone()).unwrap();
         let now = SoulStore::now_secs();
         let tx = store.conn_mut().transaction().unwrap();
         let mut docs = Vec::with_capacity(10_000);
@@ -854,59 +971,112 @@ pub fn run_throughput_benchmarks(samples: usize) -> ThroughputReport {
             docs.push((id, txt));
         }
         tx.commit().unwrap();
-        for batch in docs.chunks(500) {
-            let refs: Vec<&str> = batch.iter().map(|(_, t)| t.as_str()).collect();
-            let vecs = embedder.embed_documents(&refs).unwrap();
-            for ((id, _), v) in batch.iter().zip(vecs.iter()) {
-                vidx.upsert(embedder.space_id(), "memory", id, v).unwrap();
-            }
-        }
+
+        let lex = LexicalOnlyProvider::new("benchmark FTS5", "chk1");
         let filter = RetrievalFilter::default();
-        let _ = HybridRetriever::search(&store, &embedder, Some(&vidx), "Ryzen GPU policy", &filter).unwrap();
+        let _ = HybridRetriever::search(&store, &lex, None, "Ryzen GPU policy", &filter).unwrap();
         let q_count = 200usize;
         let t0 = Instant::now();
         for _ in 0..q_count {
-            let _ = HybridRetriever::search(&store, &embedder, Some(&vidx), "BEATRICE Ryzen 5900X policy", &filter).unwrap();
+            let _ = HybridRetriever::search(&store, &lex, None, "BEATRICE Ryzen 5900X policy", &filter).unwrap();
         }
         let elapsed_s = t0.elapsed().as_secs_f64();
         rows.push(ThroughputRow {
-            name: "clara_soul_10k_hybrid_retrieval_qps".into(),
+            name: "clara_soul_10k_fts5_retrieval_qps".into(),
             samples: q_count,
             elapsed_ms: elapsed_s * 1000.0,
             primary_rate: (q_count as f64) / elapsed_s.max(1e-9),
             primary_unit: "queries/s".into(),
             secondary_metric: format!("{:.2} ms/query avg", (elapsed_s * 1000.0) / q_count as f64),
         });
+
+        #[cfg(any(test, feature = "test-utils"))]
+        {
+            let embedder = TestVectorEmbedder::new(64, "tp_v1", "chk1");
+            let mut vidx = VectorIndex::new(embedder.space_id().clone()).unwrap();
+            for batch in docs.chunks(500) {
+                let refs: Vec<&str> = batch.iter().map(|(_, t)| t.as_str()).collect();
+                let vecs = embedder.embed_documents(&refs).unwrap();
+                for ((id, _), v) in batch.iter().zip(vecs.iter()) {
+                    vidx.upsert(embedder.space_id(), "memory", id, v).unwrap();
+                }
+            }
+            let _ = HybridRetriever::search(&store, &embedder, Some(&vidx), "Ryzen GPU policy", &filter).unwrap();
+            let t1 = Instant::now();
+            for _ in 0..q_count {
+                let _ = HybridRetriever::search(&store, &embedder, Some(&vidx), "BEATRICE Ryzen 5900X policy", &filter).unwrap();
+            }
+            let elapsed_vec_s = t1.elapsed().as_secs_f64();
+            rows.push(ThroughputRow {
+                name: "clara_soul_10k_hybrid_retrieval_qps".into(),
+                samples: q_count,
+                elapsed_ms: elapsed_vec_s * 1000.0,
+                primary_rate: (q_count as f64) / elapsed_vec_s.max(1e-9),
+                primary_unit: "queries/s".into(),
+                secondary_metric: format!("{:.2} ms/query avg", (elapsed_vec_s * 1000.0) / q_count as f64),
+            });
+        }
+        #[cfg(not(any(test, feature = "test-utils")))]
+        let _ = docs;
     }
 
-    // 10. Clara's Soul Library Ingestion Throughput (40 real TXT/Markdown/DOCX files)
+    // 10. Clara's Soul Library Ingestion Throughput (40 real Markdown/DOCX/HTML/ODT files)
     {
         let tmp = temp_bench_dir("ingest_tp");
         let lib = tmp.join("lib");
         fs::create_dir_all(&lib).unwrap();
         let mut total_bytes = 0usize;
         for i in 0..40usize {
-            let path = if i % 3 == 0 {
-                let mut buf = std::io::Cursor::new(Vec::new());
-                docx_rs::Docx::new()
-                    .add_paragraph(
-                        docx_rs::Paragraph::new()
-                            .add_run(docx_rs::Run::new().add_text(format!("Document {i}: ClaraOS hardware notes on BEATRICE."))),
-                    )
-                    .build()
-                    .pack(&mut buf)
-                    .unwrap();
-                let b = buf.into_inner();
-                total_bytes += b.len();
-                let p = lib.join(format!("doc_{i:02}.docx"));
-                fs::write(&p, b).unwrap();
-                p
-            } else {
-                let txt = format!("# Document {i}\n\nBEATRICE workstation telemetry entry {i} with Dreadnought.\n").repeat(6);
-                total_bytes += txt.len();
-                let p = lib.join(format!("doc_{i:02}.md"));
-                fs::write(&p, txt).unwrap();
-                p
+            let path = match i % 4 {
+                0 => {
+                    let mut buf = Cursor::new(Vec::new());
+                    docx_rs::Docx::new()
+                        .add_paragraph(
+                            docx_rs::Paragraph::new()
+                                .add_run(docx_rs::Run::new().add_text(format!("Document {i}: ClaraOS hardware notes on BEATRICE."))),
+                        )
+                        .build()
+                        .pack(&mut buf)
+                        .unwrap();
+                    let b = buf.into_inner();
+                    total_bytes += b.len();
+                    let p = lib.join(format!("doc_{i:02}.docx"));
+                    fs::write(&p, b).unwrap();
+                    p
+                }
+                1 => {
+                    let html = format!("<html><body><h1>Doc {i}</h1><p>BEATRICE HTML telemetry entry {i}.</p></body></html>");
+                    total_bytes += html.len();
+                    let p = lib.join(format!("doc_{i:02}.html"));
+                    fs::write(&p, html).unwrap();
+                    p
+                }
+                2 => {
+                    let mut odt_buf = Cursor::new(Vec::new());
+                    {
+                        let mut zw = ZipWriter::new(&mut odt_buf);
+                        zw.start_file("mimetype", SimpleFileOptions::default().compression_method(CompressionMethod::Stored)).unwrap();
+                        zw.write_all(b"application/vnd.oasis.opendocument.text").unwrap();
+                        zw.start_file("content.xml", SimpleFileOptions::default().compression_method(CompressionMethod::Deflated)).unwrap();
+                        let xml = format!(
+                            r#"<?xml version="1.0" encoding="UTF-8"?><office:document-content xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0"><office:body><office:text><text:p>BEATRICE ODT telemetry {i}.</text:p></office:text></office:body></office:document-content>"#
+                        );
+                        zw.write_all(xml.as_bytes()).unwrap();
+                        zw.finish().unwrap();
+                    }
+                    let b = odt_buf.into_inner();
+                    total_bytes += b.len();
+                    let p = lib.join(format!("doc_{i:02}.odt"));
+                    fs::write(&p, b).unwrap();
+                    p
+                }
+                _ => {
+                    let txt = format!("# Document {i}\n\nBEATRICE workstation telemetry entry {i} with Dreadnought.\n").repeat(6);
+                    total_bytes += txt.len();
+                    let p = lib.join(format!("doc_{i:02}.md"));
+                    fs::write(&p, txt).unwrap();
+                    p
+                }
             };
             let _ = path;
         }

@@ -1,10 +1,11 @@
 //! `SoulCoordinator`: the shared Rust application layer driving turn execution,
 //! 4-layer memory, hybrid retrieval, CoVe verification, and GPUI/voice output.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
+use tokio::sync::mpsc::UnboundedSender;
 
 use crate::adapter::{
     AdapterError, CancellationToken, EventStreamGuard, InferencePriority, InferenceRequest,
@@ -13,7 +14,10 @@ use crate::adapter::{
 use crate::beacons::BeaconStore;
 use crate::config::{PersonaManager, PersonaSnapshot, SoulConfig};
 use crate::embeddings::{EmbeddingMode, EmbeddingProvider};
-use crate::library::{list_document_statuses, scan_and_ingest_directory, DocumentStatusRow, ScanReport};
+use crate::library::{
+    list_document_statuses, scan_and_ingest_directory, DocumentStatusRow, LibraryDaemon,
+    LibraryDaemonConfig, ScanReport,
+};
 use crate::memory::{
     assemble_context, ContextBudget, ContextCandidate, ContextManifest, CurrentMemory,
     LongTermMemory, MemoryError, MemoryRecord, MemoryScope, ShortTermMemory, SourceKind,
@@ -107,7 +111,7 @@ impl From<AdapterError> for SoulError {
 pub struct SoulCoordinator {
     config: Mutex<SoulConfig>,
     config_revision: String,
-    store: Mutex<SoulStore>,
+    store: Arc<Mutex<SoulStore>>,
     persona: Mutex<PersonaManager>,
     embedder: Arc<dyn EmbeddingProvider>,
     vector_index: Mutex<Option<VectorIndex>>,
@@ -133,7 +137,7 @@ impl SoulCoordinator {
         Self {
             config: Mutex::new(config),
             config_revision: cfg_rev,
-            store: Mutex::new(store),
+            store: Arc::new(Mutex::new(store)),
             persona: Mutex::new(persona),
             embedder,
             vector_index: Mutex::new(vector_index),
@@ -159,6 +163,17 @@ impl SoulCoordinator {
 
     /// Executes the full 8-step lifecycle for one user turn.
     pub fn handle_turn(&self, req: SoulTurnRequest) -> Result<SoulTurnOutcome, SoulError> {
+        self.handle_turn_streaming(req, None, None)
+    }
+
+    /// Executes the full 8-step lifecycle for one user turn while streaming live [`SoulEvent`]s
+    /// to `event_tx` and delivering ONLY accepted post-CoVe assistant text to `voice_tx`.
+    pub fn handle_turn_streaming(
+        &self,
+        req: SoulTurnRequest,
+        event_tx: Option<UnboundedSender<SoulEvent>>,
+        voice_tx: Option<UnboundedSender<String>>,
+    ) -> Result<SoulTurnOutcome, SoulError> {
         // 1. Validate request size without silently discarding input.
         if req.user_message.trim().is_empty() {
             return Err(SoulError::InvalidInput("user message cannot be empty".into()));
@@ -180,9 +195,12 @@ impl SoulCoordinator {
         let emit = |events: &mut Vec<SoulEvent>,
                     guard: &mut EventStreamGuard,
                     kind: SoulEventKind| {
-            let mut s = self.next_seq.lock().unwrap();
-            let seq = *s;
-            *s += 1;
+            let seq = {
+                let mut s = self.next_seq.lock().unwrap();
+                let seq = *s;
+                *s += 1;
+                seq
+            };
             let ev = SoulEvent {
                 schema_version: 1,
                 seq,
@@ -192,6 +210,9 @@ impl SoulCoordinator {
                 kind,
             };
             if guard.accept(&ev) {
+                if let Some(ref tx) = event_tx {
+                    let _ = tx.send(ev.clone());
+                }
                 events.push(ev);
             }
         };
@@ -352,6 +373,14 @@ impl SoulCoordinator {
         *self.last_context_manifest.lock().unwrap() = Some(context.manifest.clone());
 
         // 5. Submit through shared inference scheduler.
+        let mode = VerificationMode::parse(&cfg.verification.mode);
+        let has_doc_evidence = retrieved.iter().any(|r| r.record_kind == "chunk");
+        let suppress_draft_deltas = mode == VerificationMode::Strict
+            || (mode == VerificationMode::Adaptive && has_doc_evidence && !req.is_nvsr_fiction);
+        let mut streamed_text_delta = false;
+        let mut saw_reasoning_meta = false;
+        let mut saw_usage = false;
+
         let inf_req = InferenceRequest {
             request_id: req.request_id.clone(),
             priority: InferencePriority::Interactive,
@@ -360,7 +389,25 @@ impl SoulCoordinator {
             temperature: 0.0,
             cancellation: req.cancellation.clone(),
         };
-        let inf_resp = match self.scheduler.submit(&inf_req) {
+        let inf_resp = match self.scheduler.submit_streaming(&inf_req, &mut |kind| match kind {
+            SoulEventKind::TextDelta(ref delta) => {
+                if !suppress_draft_deltas && !delta.is_empty() {
+                    streamed_text_delta = true;
+                    emit(&mut events, &mut guard, kind);
+                }
+            }
+            SoulEventKind::ReasoningMeta(_) => {
+                saw_reasoning_meta = true;
+                emit(&mut events, &mut guard, kind);
+            }
+            SoulEventKind::Usage { .. } => {
+                saw_usage = true;
+                emit(&mut events, &mut guard, kind);
+            }
+            other => {
+                emit(&mut events, &mut guard, other);
+            }
+        }) {
             Ok(r) => r,
             Err(AdapterError::Cancelled) => {
                 // Persist explicit InterruptedReply checkpoint, never mark as completed.
@@ -402,21 +449,23 @@ impl SoulCoordinator {
         };
 
         // 6. Separate reasoning channel metadata from candidate answer text.
-        if let Some(ref meta) = inf_resp.reasoning_meta {
-            emit(&mut events, &mut guard, SoulEventKind::ReasoningMeta(meta.clone()));
+        if !saw_reasoning_meta {
+            if let Some(ref meta) = inf_resp.reasoning_meta {
+                emit(&mut events, &mut guard, SoulEventKind::ReasoningMeta(meta.clone()));
+            }
         }
-        emit(
-            &mut events,
-            &mut guard,
-            SoulEventKind::Usage {
-                prompt_tokens: inf_resp.prompt_tokens,
-                completion_tokens: inf_resp.completion_tokens,
-                exact: inf_resp.exact_token_counts,
-            },
-        );
+        if !saw_usage {
+            emit(
+                &mut events,
+                &mut guard,
+                SoulEventKind::Usage {
+                    prompt_tokens: inf_resp.prompt_tokens,
+                    completion_tokens: inf_resp.completion_tokens,
+                    exact: inf_resp.exact_token_counts,
+                },
+            );
+        }
 
-        let mode = VerificationMode::parse(&cfg.verification.mode);
-        let has_doc_evidence = retrieved.iter().any(|r| r.record_kind == "chunk");
         if mode == VerificationMode::Strict {
             emit(
                 &mut events,
@@ -464,11 +513,13 @@ impl SoulCoordinator {
                 emit(&mut events, &mut guard, SoulEventKind::Citation(r.clone()));
             }
         }
-        emit(
-            &mut events,
-            &mut guard,
-            SoulEventKind::TextDelta(outcome.final_answer.clone()),
-        );
+        if (outcome.draft_rejected || !streamed_text_delta) && !outcome.final_answer.is_empty() {
+            emit(
+                &mut events,
+                &mut guard,
+                SoulEventKind::TextDelta(outcome.final_answer.clone()),
+            );
+        }
         emit(&mut events, &mut guard, SoulEventKind::Completed);
 
         // 8. Persist accepted assistant answer and drain learning outbox; isolate rejected drafts.
@@ -534,6 +585,9 @@ impl SoulCoordinator {
         let voice_eligible_text = if outcome.final_answer.trim().is_empty() {
             None
         } else {
+            if let Some(ref vtx) = voice_tx {
+                let _ = vtx.send(outcome.final_answer.clone());
+            }
             Some(outcome.final_answer.clone())
         };
 
@@ -574,6 +628,49 @@ impl SoulCoordinator {
             }
         }
         Ok(report)
+    }
+
+    /// Starts an async Tokio [`LibraryDaemon`] against this coordinator's store and settings.
+    pub fn start_library_daemon(
+        &self,
+        library_dir: PathBuf,
+        vector_index_path: Option<PathBuf>,
+    ) -> Result<LibraryDaemon, SoulError> {
+        let cfg = self.config.lock().unwrap().clone();
+        if let Some(vpath) = vector_index_path.as_deref() {
+            if !matches!(self.embedder.mode(), EmbeddingMode::LexicalOnly { .. }) {
+                let store = self.store.lock().unwrap();
+                let idx = rebuild_vector_index_atomic(&store, &*self.embedder, vpath)
+                    .map_err(|e| SoulError::Other(e.to_string()))?;
+                *self.vector_index.lock().unwrap() = Some(idx);
+            }
+        }
+        let daemon_cfg = LibraryDaemonConfig::new(library_dir, cfg.library);
+        LibraryDaemon::start(Arc::clone(&self.store), daemon_cfg, None)
+            .map_err(|e| SoulError::Other(e.to_string()))
+    }
+
+    /// Starts an async Tokio [`LibraryDaemon`] with custom daemon configuration and cancellation token.
+    pub fn start_library_daemon_with_config(
+        &self,
+        daemon_cfg: LibraryDaemonConfig,
+        cancellation: Option<CancellationToken>,
+    ) -> Result<LibraryDaemon, SoulError> {
+        LibraryDaemon::start(Arc::clone(&self.store), daemon_cfg, cancellation)
+            .map_err(|e| SoulError::Other(e.to_string()))
+    }
+
+    /// Rebuilds and activates the coordinator's [`VectorIndex`] from the current SQLite store.
+    pub fn sync_vector_index(&self, vector_index_path: &Path) -> Result<usize, SoulError> {
+        if matches!(self.embedder.mode(), EmbeddingMode::LexicalOnly { .. }) {
+            return Ok(0);
+        }
+        let store = self.store.lock().unwrap();
+        let idx = rebuild_vector_index_atomic(&store, &*self.embedder, vector_index_path)
+            .map_err(|e| SoulError::Other(e.to_string()))?;
+        let count = idx.len();
+        *self.vector_index.lock().unwrap() = Some(idx);
+        Ok(count)
     }
 
     /// Returns a live snapshot of UI/diagnostics state for GPUI settings and inspection panels.

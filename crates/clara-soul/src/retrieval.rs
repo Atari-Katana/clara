@@ -106,6 +106,52 @@ impl VectorIndex {
         self.key_to_record.is_empty()
     }
 
+    fn composite_key(kind: &str, id: &str) -> String {
+        format!("{kind}:{id}")
+    }
+
+    /// Removes a record by `(kind, id)` from the USearch index and both key maps.
+    ///
+    /// Returns `Ok(true)` if the record existed and was removed, or `Ok(false)` if absent.
+    pub fn remove(&mut self, kind: &str, id: &str) -> Result<bool, RetrievalError> {
+        let composite = Self::composite_key(kind, id);
+        let Some(&key) = self.record_to_key.get(&composite) else {
+            return Ok(false);
+        };
+        self.index
+            .remove(key)
+            .map_err(|e| RetrievalError::Vector(e.to_string()))?;
+        self.record_to_key.remove(&composite);
+        self.key_to_record.remove(&key);
+        Ok(true)
+    }
+
+    /// Incrementally synchronizes a record in the USearch index under `space`.
+    ///
+    /// When `vector` is `Some(vec)`, inserts or updates the vector; when `None`, removes any
+    /// existing vector for `(kind, id)`. Always validates `space` compatibility first.
+    pub fn sync_record(
+        &mut self,
+        space: &EmbeddingSpaceId,
+        kind: &str,
+        id: &str,
+        vector: Option<&[f32]>,
+    ) -> Result<(), RetrievalError> {
+        if space.space_key() != self.space.space_key() {
+            return Err(RetrievalError::IncompatibleVectorSpace {
+                expected: self.space.space_key(),
+                found: space.space_key(),
+            });
+        }
+        match vector {
+            Some(vec) => self.upsert(space, kind, id, vec),
+            None => {
+                let _ = self.remove(kind, id)?;
+                Ok(())
+            }
+        }
+    }
+
     /// Inserts or updates a vector under `space`, rejecting incompatible spaces or dimensions.
     pub fn upsert(
         &mut self,
@@ -126,19 +172,19 @@ impl VectorIndex {
                 actual: vector.len(),
             }));
         }
-        let composite = format!("{kind}:{record_id}");
-        if let Some(&old_key) = self.record_to_key.get(&composite) {
-            let _ = self.index.remove(old_key);
-            self.key_to_record.remove(&old_key);
+        if vector.iter().any(|v| !v.is_finite()) {
+            return Err(RetrievalError::Embed(EmbedError::NonFiniteOutput));
         }
-        let key = self.next_key;
-        self.next_key += 1;
         if self.index.size() + 1 >= self.index.capacity() {
             let new_cap = (self.index.capacity().max(32)) * 2;
             self.index
                 .reserve(new_cap)
                 .map_err(|e| RetrievalError::Vector(e.to_string()))?;
         }
+        let _ = self.remove(kind, record_id)?;
+        let composite = Self::composite_key(kind, record_id);
+        let key = self.next_key;
+        self.next_key += 1;
         self.index
             .add(key, vector)
             .map_err(|e| RetrievalError::Vector(e.to_string()))?;
@@ -675,6 +721,119 @@ mod tests {
         assert!(matches!(lex_rep.mode, EmbeddingMode::LexicalOnly { .. }));
         assert_eq!(lex_rep.vector_hits, 0);
         assert_eq!(lex_rep.results[0].id, "mem_rtx");
+
+        let _ = fs::remove_file(&tmp);
+        let _ = fs::remove_file(tmp.with_extension("meta.json"));
+    }
+
+    fn assert_index_maps_consistent(idx: &VectorIndex) {
+        assert_eq!(idx.key_to_record.len(), idx.record_to_key.len());
+        for (&key, (kind, id)) in &idx.key_to_record {
+            let composite = format!("{kind}:{id}");
+            assert_eq!(idx.record_to_key.get(&composite), Some(&key));
+        }
+    }
+
+    #[test]
+    fn vector_index_remove_and_sync_record_keep_maps_consistent() {
+        let space = EmbeddingSpaceId::http_neural(
+            "http_ollama",
+            "nomic-embed-text",
+            "v1",
+            4,
+            "cosine",
+            true,
+            "tok1",
+            "chk1",
+        );
+        let wrong_space = EmbeddingSpaceId::http_neural(
+            "http_ollama",
+            "nomic-embed-text",
+            "v2",
+            4,
+            "cosine",
+            true,
+            "tok1",
+            "chk1",
+        );
+
+        let mut idx = VectorIndex::new(space.clone()).unwrap();
+        assert_index_maps_consistent(&idx);
+
+        // Removing missing record returns false cleanly
+        assert!(!idx.remove("memory", "missing").unwrap());
+        assert!(idx.is_empty());
+
+        // Insert initial records via upsert and sync_record
+        idx.upsert(&space, "memory", "m1", &[1.0, 0.0, 0.0, 0.0])
+            .unwrap();
+        idx.sync_record(&space, "chunk", "c1", Some(&[0.0, 1.0, 0.0, 0.0]))
+            .unwrap();
+        assert_eq!(idx.len(), 2);
+        assert_index_maps_consistent(&idx);
+
+        // Update existing record via sync_record(Some)
+        idx.sync_record(&space, "chunk", "c1", Some(&[0.0, 0.0, 1.0, 0.0]))
+            .unwrap();
+        assert_eq!(idx.len(), 2);
+        assert_index_maps_consistent(&idx);
+
+        let hits_z = idx.search(&space, &[0.0, 0.0, 1.0, 0.0], 2).unwrap();
+        assert_eq!(hits_z[0].0, "chunk");
+        assert_eq!(hits_z[0].1, "c1");
+        assert!(hits_z[0].2 > 0.99);
+
+        // Remove m1 explicitly
+        assert!(idx.remove("memory", "m1").unwrap());
+        assert!(!idx.remove("memory", "m1").unwrap());
+        assert_eq!(idx.len(), 1);
+        assert_index_maps_consistent(&idx);
+
+        let hits_x = idx.search(&space, &[1.0, 0.0, 0.0, 0.0], 4).unwrap();
+        assert_eq!(hits_x.len(), 1);
+        assert_eq!(hits_x[0].1, "c1");
+
+        // Reject incompatible space on sync_record even when vector is None
+        assert!(matches!(
+            idx.sync_record(&wrong_space, "chunk", "c1", None),
+            Err(RetrievalError::IncompatibleVectorSpace { .. })
+        ));
+        assert_eq!(idx.len(), 1);
+        assert_index_maps_consistent(&idx);
+
+        // Reject wrong dimension on sync_record without mutating existing record
+        assert!(matches!(
+            idx.sync_record(&space, "chunk", "c1", Some(&[1.0, 0.0])),
+            Err(RetrievalError::Embed(EmbedError::DimensionMismatch {
+                expected: 4,
+                actual: 2
+            }))
+        ));
+        assert_eq!(idx.len(), 1);
+        assert_index_maps_consistent(&idx);
+
+        // Add m2 and remove c1 via sync_record(None)
+        idx.sync_record(&space, "memory", "m2", Some(&[0.0, 0.0, 0.0, 1.0]))
+            .unwrap();
+        idx.sync_record(&space, "chunk", "c1", None).unwrap();
+        // Idempotent second deletion via sync_record(None)
+        idx.sync_record(&space, "chunk", "c1", None).unwrap();
+        assert_eq!(idx.len(), 1);
+        assert_index_maps_consistent(&idx);
+
+        // Save and reload after removals/updates preserves exact map consistency
+        let tmp = std::env::temp_dir().join(format!(
+            "clara_soul_sync_{}.usearch",
+            std::process::id()
+        ));
+        idx.save_atomic(&tmp).unwrap();
+        let loaded = VectorIndex::load(&tmp, &space).unwrap();
+        assert_eq!(loaded.len(), 1);
+        assert_index_maps_consistent(&loaded);
+        let loaded_hits = loaded.search(&space, &[0.0, 0.0, 0.0, 1.0], 2).unwrap();
+        assert_eq!(loaded_hits.len(), 1);
+        assert_eq!(loaded_hits[0].0, "memory");
+        assert_eq!(loaded_hits[0].1, "m2");
 
         let _ = fs::remove_file(&tmp);
         let _ = fs::remove_file(tmp.with_extension("meta.json"));
