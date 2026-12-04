@@ -1,6 +1,7 @@
 [workspace]
 members = [
     "crates/dreadnought",
+    "crates/dreadnought-core",
 ]
 resolver = "2"
 

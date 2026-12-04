@@ -1,0 +1,7 @@
+[package]
+name = "dreadnought-core"
+version.workspace = true
+edition.workspace = true
+description = "SGLang-inspired pure-Rust serving core for Dreadnought"
+
+[dependencies]
