@@ -3,6 +3,7 @@ members = [
     "crates/dreadnought",
     "crates/dreadnought-core",
     "crates/dreadnought-rotorquant",
+    "crates/dreadnought-spec",
 ]
 resolver = "2"
 

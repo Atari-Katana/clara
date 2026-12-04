@@ -1,0 +1,7 @@
+[package]
+name = "dreadnought-spec"
+version.workspace = true
+edition.workspace = true
+description = "EAGLE-2/3 speculative decoding draft-verify engine for Dreadnought"
+
+[dependencies]
