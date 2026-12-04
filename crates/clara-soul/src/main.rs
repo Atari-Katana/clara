@@ -2,7 +2,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use clara_soul::adapter::{CancellationToken, DreadnoughtInferenceBackend, SharedInferenceScheduler};
-use clara_soul::bench::run_benchmarks;
+use clara_soul::bench::{run_benchmarks, run_throughput_benchmarks};
 use clara_soul::config::{resolve_library_dir, PersonaManager, SoulConfig};
 use clara_soul::coordinator::{SoulCoordinator, SoulTurnRequest};
 use clara_soul::diagnostics::run_diagnostics;
@@ -31,6 +31,14 @@ fn main() {
                 .and_then(|s| s.parse::<usize>().ok())
                 .unwrap_or(15);
             let report = run_benchmarks(samples);
+            println!("{}", serde_json::to_string_pretty(&report).unwrap());
+        }
+        "throughput" => {
+            let samples = args
+                .get(1)
+                .and_then(|s| s.parse::<usize>().ok())
+                .unwrap_or(20);
+            let report = run_throughput_benchmarks(samples);
             println!("{}", serde_json::to_string_pretty(&report).unwrap());
         }
         "formats" => {
