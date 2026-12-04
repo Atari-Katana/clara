@@ -1,8 +1,10 @@
 //! Clara's soul application layer integrated with Dreadnought.
 
+pub mod adapter;
 pub mod beacons;
 pub mod codec;
 pub mod config;
+pub mod coordinator;
 pub mod embeddings;
 pub mod library;
 pub mod memory;
