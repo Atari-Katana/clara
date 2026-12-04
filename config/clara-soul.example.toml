@@ -1,0 +1,41 @@
+[soul]
+enabled = true
+personality_file = "personality.toml"
+
+[soul.memory]
+recent_turn_limit = 24
+active_window_hours = 72
+retrieval_candidates = 32
+retrieval_results = 8
+
+[soul.library]
+enabled = true
+watch = true
+reconcile_seconds = 60
+max_file_mib = 16
+max_extracted_mib = 64
+workers = 1
+
+[soul.embeddings]
+provider = "fastembed"
+model = "bge-small-en-v1.5"
+device = "cpu"
+intra_threads = 2
+download_on_first_chat = false
+
+[soul.compression]
+codec = "lz4"
+retain_original_information = true
+
+[soul.verification]
+mode = "adaptive"
+max_claims = 8
+max_model_calls = 12
+max_repair_attempts = 1
+deadline_seconds = 45
+
+[soul.beacons]
+enabled = true
+max_selected = 4
+max_total_tokens = 256
+max_expansion_depth = 1

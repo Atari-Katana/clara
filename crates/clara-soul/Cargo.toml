@@ -1,0 +1,26 @@
+[package]
+name = "clara-soul"
+version.workspace = true
+edition.workspace = true
+description = "Clara's soul: shared Rust memory, retrieval, document ingestion, CoVe verification, and Dreadnought integration"
+
+[dependencies]
+dreadnought = { path = "../dreadnought", features = ["dreadnought-sglang-core", "dreadnought-rotorquant", "dreadnought-spec"] }
+dreadnought-core = { path = "../dreadnought-core" }
+dreadnought-rotorquant = { path = "../dreadnought-rotorquant" }
+dreadnought-spec = { path = "../dreadnought-spec" }
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "macros", "fs"] }
+rusqlite = { version = "0.43", features = ["bundled"] }
+usearch = "2.26"
+fastembed = { version = "7.8", default-features = false, features = ["onnx", "ort-load-dynamic", "fancy-regex"] }
+text-splitter = { version = "0.33", features = ["markdown"] }
+lz4_flex = "0.14"
+notify = "9"
+notify-debouncer-mini = "0.8"
+lopdf = "0.47"
+docx-rs = "0.4"
+calamine = "0.39"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "1"
+sha2 = "0.11"
