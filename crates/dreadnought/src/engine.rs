@@ -122,6 +122,83 @@ impl Engine {
         let ratio = kv.compression_ratio();
         (res, ratio)
     }
+
+    /// Runs EAGLE-3 speculative decoding against a `DenseKvCache`, preserving exact target distribution.
+    #[cfg(feature = "dreadnought-spec")]
+    pub fn generate_speculative<D: dreadnought_spec::eagle3::Eagle3DraftModel>(
+        &self,
+        prompt: &[u32],
+        config: &GenerationConfig,
+        draft: &mut D,
+        spec_cfg: &dreadnought_spec::eagle3::Eagle3Config,
+    ) -> (GenerationResult, dreadnought_spec::eagle3::SpeculativeStats) {
+        let cfg = self.model.config();
+        let mut kv = DenseKvCache::new(cfg.num_layers, cfg.num_kv_heads, cfg.head_dim);
+        self.generate_speculative_with_kv(prompt, config, &mut kv, draft, spec_cfg)
+    }
+
+    /// Runs EAGLE-3 speculative decoding against an arbitrary [`KvCache`].
+    #[cfg(feature = "dreadnought-spec")]
+    pub fn generate_speculative_with_kv<K: KvCache, D: dreadnought_spec::eagle3::Eagle3DraftModel>(
+        &self,
+        prompt: &[u32],
+        config: &GenerationConfig,
+        kv: &mut K,
+        draft: &mut D,
+        spec_cfg: &dreadnought_spec::eagle3::Eagle3Config,
+    ) -> (GenerationResult, dreadnought_spec::eagle3::SpeculativeStats) {
+        let mut target = ModelKvSpecTarget {
+            model: &self.model,
+            kv,
+        };
+        let (generated_tokens, step_logits, stats) = dreadnought_spec::eagle3::run_eagle3_loop(
+            &mut target,
+            draft,
+            prompt,
+            config.max_new_tokens,
+            config.eos_token_id,
+            spec_cfg,
+        );
+        (
+            GenerationResult {
+                engine: ENGINE_NAME,
+                prompt_tokens: prompt.to_vec(),
+                generated_tokens,
+                step_logits,
+            },
+            stats,
+        )
+    }
+}
+
+/// Bridges a [`TransformerModel`] + [`KvCache`] to [`dreadnought_spec::eagle3::SpecTargetBackend`].
+#[cfg(feature = "dreadnought-spec")]
+pub struct ModelKvSpecTarget<'a, K: KvCache> {
+    pub model: &'a TransformerModel,
+    pub kv: &'a mut K,
+}
+
+#[cfg(feature = "dreadnought-spec")]
+impl<'a, K: KvCache> dreadnought_spec::eagle3::SpecTargetBackend for ModelKvSpecTarget<'a, K> {
+    fn forward_with_hidden(
+        &mut self,
+        token_id: u32,
+        pos: usize,
+        capture_layers: &[usize],
+    ) -> (Vec<f32>, Vec<Vec<f32>>) {
+        let out = self
+            .model
+            .forward_token_with_hidden(token_id, pos, self.kv, capture_layers);
+        (out.logits, out.captured_hidden)
+    }
+
+    fn kv_len(&self) -> usize {
+        self.kv.seq_len()
+    }
+
+    fn rollback_kv(&mut self, new_len: usize) {
+        self.kv.truncate(new_len);
+    }
 }
 
 /// Computes perplexity `exp(-mean(ln(p(target_token))))` over aligned logit steps.
