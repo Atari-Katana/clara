@@ -1,0 +1,10 @@
+[package]
+name = "dreadnought"
+version.workspace = true
+edition.workspace = true
+description = "Dreadnought: 100% pure-Rust LLM inference engine"
+
+[features]
+default = []
+
+[dependencies]

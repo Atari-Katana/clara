@@ -1,0 +1,132 @@
+//! Baseline single-sequence autoregressive generation engine for Dreadnought.
+
+use crate::kv::{DenseKvCache, KvCache};
+use crate::model::TransformerModel;
+use crate::sampler::{softmax, Sampler, SamplingParams};
+
+/// Canonical engine name displayed in all logs, metrics, and CLI output.
+pub const ENGINE_NAME: &str = "Dreadnought";
+
+/// Configuration for a single generation request.
+#[derive(Debug, Clone)]
+pub struct GenerationConfig {
+    pub max_new_tokens: usize,
+    pub sampling: SamplingParams,
+    pub eos_token_id: Option<u32>,
+}
+
+/// Output produced by [`Engine::generate`].
+#[derive(Debug, Clone)]
+pub struct GenerationResult {
+    pub engine: &'static str,
+    pub prompt_tokens: Vec<u32>,
+    pub generated_tokens: Vec<u32>,
+    pub step_logits: Vec<Vec<f32>>,
+}
+
+/// Primary Dreadnought inference engine.
+#[derive(Debug, Clone)]
+pub struct Engine {
+    model: TransformerModel,
+}
+
+impl Engine {
+    /// Creates a new Dreadnought `Engine` wrapping `model`.
+    pub fn new(model: TransformerModel) -> Self {
+        Self { model }
+    }
+
+    /// Returns a reference to the underlying `TransformerModel`.
+    pub fn model(&self) -> &TransformerModel {
+        &self.model
+    }
+
+    /// Returns a human-readable Dreadnought status banner.
+    pub fn banner(&self) -> String {
+        let cfg = self.model.config();
+        format!(
+            "{ENGINE_NAME} (pure-Rust LLM engine) | layers={} heads={}/{} head_dim={} vocab={}",
+            cfg.num_layers, cfg.num_heads, cfg.num_kv_heads, cfg.head_dim, cfg.vocab_size
+        )
+    }
+
+    /// Runs the baseline single-sequence autoregressive generation loop using `DenseKvCache`.
+    ///
+    /// With all `dreadnought-*` feature flags disabled, this path is completely self-contained
+    /// and deterministic.
+    pub fn generate(&self, prompt: &[u32], config: &GenerationConfig) -> GenerationResult {
+        assert!(!prompt.is_empty(), "prompt must contain at least one token");
+        let cfg = self.model.config();
+        let mut kv = DenseKvCache::new(cfg.num_layers, cfg.num_kv_heads, cfg.head_dim);
+        self.generate_with_kv(prompt, config, &mut kv)
+    }
+
+    /// Runs autoregressive generation against an arbitrary [`KvCache`] implementation.
+    pub fn generate_with_kv(
+        &self,
+        prompt: &[u32],
+        config: &GenerationConfig,
+        kv: &mut dyn KvCache,
+    ) -> GenerationResult {
+        assert!(!prompt.is_empty(), "prompt must contain at least one token");
+        let mut sampler = Sampler::new(config.sampling.seed);
+
+        let mut last_logits = Vec::new();
+        for (pos, &tok) in prompt.iter().enumerate() {
+            last_logits = self.model.forward_token(tok, pos, kv);
+        }
+
+        let mut generated_tokens = Vec::with_capacity(config.max_new_tokens);
+        let mut step_logits = Vec::with_capacity(config.max_new_tokens);
+        let mut pos = prompt.len();
+
+        for step in 0..config.max_new_tokens {
+            let next_token = sampler.sample(&last_logits, &config.sampling);
+            step_logits.push(last_logits);
+            generated_tokens.push(next_token);
+
+            if config.eos_token_id == Some(next_token) || step + 1 == config.max_new_tokens {
+                break;
+            }
+
+            last_logits = self.model.forward_token(next_token, pos, kv);
+            pos += 1;
+        }
+
+        GenerationResult {
+            engine: ENGINE_NAME,
+            prompt_tokens: prompt.to_vec(),
+            generated_tokens,
+            step_logits,
+        }
+    }
+}
+
+/// Computes perplexity `exp(-mean(ln(p(target_token))))` over aligned logit steps.
+pub fn compute_perplexity(logits_per_step: &[Vec<f32>], target_tokens: &[u32]) -> f64 {
+    assert_eq!(logits_per_step.len(), target_tokens.len());
+    if logits_per_step.is_empty() {
+        return 1.0;
+    }
+    let mut nll_sum = 0.0f64;
+    for (logits, &tok) in logits_per_step.iter().zip(target_tokens.iter()) {
+        let probs = softmax(logits, 1.0);
+        let p = (probs[tok as usize] as f64).max(1e-30);
+        nll_sum -= p.ln();
+    }
+    (nll_sum / (logits_per_step.len() as f64)).exp()
+}
+
+/// Computes a deterministic 64-bit FNV-1a hash over the exact `f32::to_bits()` of all logits.
+pub fn fnv1a_logits_hash(logits_per_step: &[Vec<f32>]) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for step in logits_per_step {
+        for &v in step {
+            for b in v.to_bits().to_le_bytes() {
+                hash ^= b as u64;
+                hash = hash.wrapping_mul(0x0100_0000_01b3);
+            }
+        }
+    }
+    hash
+}
