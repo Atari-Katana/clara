@@ -169,6 +169,35 @@ impl Engine {
             stats,
         )
     }
+
+    /// Runs EAGLE-3 speculative decoding against a `RotorQuantKvCache` at runtime `mode`.
+    #[cfg(all(feature = "dreadnought-rotorquant", feature = "dreadnought-spec"))]
+    pub fn generate_speculative_with_rotorquant<D: dreadnought_spec::eagle3::Eagle3DraftModel>(
+        &self,
+        prompt: &[u32],
+        config: &GenerationConfig,
+        mode: dreadnought_rotorquant::Mode,
+        rotor_seed: u64,
+        draft: &mut D,
+        spec_cfg: &dreadnought_spec::eagle3::Eagle3Config,
+    ) -> (
+        GenerationResult,
+        dreadnought_spec::eagle3::SpeculativeStats,
+        f64,
+    ) {
+        let cfg = self.model.config();
+        let mut kv = crate::kv::RotorQuantKvCache::new(
+            cfg.num_layers,
+            cfg.num_kv_heads,
+            cfg.head_dim,
+            mode,
+            rotor_seed,
+        );
+        let (res, stats) =
+            self.generate_speculative_with_kv(prompt, config, &mut kv, draft, spec_cfg);
+        let ratio = kv.compression_ratio();
+        (res, stats, ratio)
+    }
 }
 
 /// Bridges a [`TransformerModel`] + [`KvCache`] to [`dreadnought_spec::eagle3::SpecTargetBackend`].
