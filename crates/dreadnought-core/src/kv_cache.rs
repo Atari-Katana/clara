@@ -439,6 +439,8 @@ pub trait PagedLayerAccess {
     fn seq_len(&self) -> usize;
     fn append_layer_token(&mut self, layer: usize, k: &[f32], v: &[f32]);
     fn read_layer(&self, layer: usize, out_k: &mut Vec<f32>, out_v: &mut Vec<f32>);
+    fn truncate(&mut self, new_len: usize);
+    fn clear(&mut self);
 }
 
 /// Scoped mutable view binding a [`SequenceKvState`] and its [`PagedKvPool`].
@@ -472,5 +474,63 @@ impl<'a, C: PageCodec> PagedLayerAccess for PagedSequenceView<'a, C> {
 
     fn read_layer(&self, layer: usize, out_k: &mut Vec<f32>, out_v: &mut Vec<f32>) {
         self.seq.read_layer(self.pool, layer, out_k, out_v);
+    }
+
+    fn truncate(&mut self, new_len: usize) {
+        if new_len < self.seq.len() {
+            self.seq
+                .truncate(self.pool, new_len)
+                .expect("paged KV truncate failed");
+        }
+    }
+
+    fn clear(&mut self) {
+        self.seq.release_all(self.pool);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn paged_sequence_view_truncate_and_clear_delegate_correctly() {
+        let cfg = PageConfig {
+            num_layers: 1,
+            num_kv_heads: 1,
+            head_dim: 2,
+            page_size: 2,
+            max_pages: 4,
+        };
+        let mut pool = PagedKvPool::new_dense(cfg);
+        let mut seq = SequenceKvState::new();
+        {
+            let mut view = PagedSequenceView {
+                seq: &mut seq,
+                pool: &mut pool,
+            };
+            view.append_layer_token(0, &[1.0, 2.0], &[3.0, 4.0]);
+            view.append_layer_token(0, &[5.0, 6.0], &[7.0, 8.0]);
+            view.append_layer_token(0, &[9.0, 10.0], &[11.0, 12.0]);
+            assert_eq!(view.seq_len(), 3);
+
+            // Truncating above current length is a safe no-op
+            view.truncate(10);
+            assert_eq!(view.seq_len(), 3);
+
+            // Truncate down to 1 token
+            view.truncate(1);
+            assert_eq!(view.seq_len(), 1);
+            let mut k = Vec::new();
+            let mut v = Vec::new();
+            view.read_layer(0, &mut k, &mut v);
+            assert_eq!(k, vec![1.0, 2.0]);
+            assert_eq!(v, vec![3.0, 4.0]);
+
+            // Clear releases all pages
+            view.clear();
+            assert_eq!(view.seq_len(), 0);
+        }
+        assert_eq!(pool.used_pages(), 0);
     }
 }

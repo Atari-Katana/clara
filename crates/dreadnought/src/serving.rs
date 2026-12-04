@@ -44,12 +44,12 @@ impl<'a> KvCache for PagedKvAdapter<'a> {
         self.inner.read_layer(layer, out_k, out_v);
     }
 
-    fn truncate(&mut self, _new_len: usize) {
-        panic!("truncate is managed at sequence level in PagedKvPool");
+    fn truncate(&mut self, new_len: usize) {
+        self.inner.truncate(new_len);
     }
 
     fn clear(&mut self) {
-        panic!("clear is managed at sequence level in PagedKvPool");
+        self.inner.clear();
     }
 }
 
@@ -352,6 +352,32 @@ impl<C: PageCodec> DreadnoughtServingEngine<C> {
         Vec<Vec<f32>>,
         dreadnought_spec::eagle3::SpeculativeStats,
     ) {
+        self.serve_speculative_streaming(
+            prompt,
+            max_new_tokens,
+            eos_token_id,
+            draft,
+            spec_cfg,
+            &mut |_, _| {},
+        )
+    }
+
+    /// Serves a request using RadixCache prefix reuse, CoW paged KV storage, and EAGLE-3 decoding,
+    /// invoking `on_token(token_id, step)` as each verified/committed token is accepted (including
+    /// step `0` immediately after prefill for accurate TTFT measurement).
+    pub fn serve_speculative_streaming<D: dreadnought_spec::eagle3::Eagle3DraftModel>(
+        &mut self,
+        prompt: &[u32],
+        max_new_tokens: usize,
+        eos_token_id: Option<u32>,
+        draft: &mut D,
+        spec_cfg: &dreadnought_spec::eagle3::Eagle3Config,
+        on_token: &mut (impl FnMut(u32, usize) + ?Sized),
+    ) -> (
+        Vec<u32>,
+        Vec<Vec<f32>>,
+        dreadnought_spec::eagle3::SpeculativeStats,
+    ) {
         assert!(!prompt.is_empty(), "prompt must not be empty");
         let page_size = self.inner.scheduler().pool().config().page_size;
 
@@ -406,13 +432,14 @@ impl<C: PageCodec> DreadnoughtServingEngine<C> {
                 seq: &mut seq,
                 pool: sched.pool_mut(),
             };
-            dreadnought_spec::eagle3::run_eagle3_loop(
+            dreadnought_spec::eagle3::run_eagle3_loop_streaming(
                 &mut target,
                 draft,
                 uncached_prompt,
                 max_new_tokens,
                 eos_token_id,
                 spec_cfg,
+                on_token,
             )
         };
 
@@ -444,5 +471,91 @@ impl<C: PageCodec> DreadnoughtServingEngine<C> {
         }
 
         (generated, step_logits, stats)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use dreadnought_core::kv_cache::{PagedKvPool, PagedSequenceView, SequenceKvState};
+
+    #[test]
+    fn paged_kv_adapter_truncate_and_clear_do_not_panic() {
+        let cfg = PageConfig {
+            num_layers: 1,
+            num_kv_heads: 1,
+            head_dim: 2,
+            page_size: 2,
+            max_pages: 4,
+        };
+        let mut pool = PagedKvPool::new_dense(cfg);
+        let mut seq = SequenceKvState::new();
+        {
+            let mut view = PagedSequenceView {
+                seq: &mut seq,
+                pool: &mut pool,
+            };
+            let mut adapter = PagedKvAdapter::new(&mut view);
+            adapter.append(0, &[1.0, 2.0], &[3.0, 4.0]);
+            adapter.append(0, &[5.0, 6.0], &[7.0, 8.0]);
+            assert_eq!(adapter.seq_len(), 2);
+
+            adapter.truncate(1);
+            assert_eq!(adapter.seq_len(), 1);
+            let mut k = Vec::new();
+            let mut v = Vec::new();
+            adapter.read_layer(0, &mut k, &mut v);
+            assert_eq!(k, vec![1.0, 2.0]);
+            assert_eq!(v, vec![3.0, 4.0]);
+
+            adapter.clear();
+            assert_eq!(adapter.seq_len(), 0);
+        }
+        assert_eq!(pool.used_pages(), 0);
+    }
+
+    #[cfg(feature = "dreadnought-spec")]
+    #[test]
+    fn serve_speculative_streaming_emits_exact_tokens_in_order() {
+        use crate::engine::fnv1a_logits_hash;
+        use crate::model::TransformerConfig;
+        use dreadnought_spec::eagle3::{Eagle3Config, Eagle3DraftHead};
+
+        let cfg = TransformerConfig::tiny_test();
+        let model = TransformerModel::new_deterministic(cfg.clone(), 42);
+        let mut engine_a = DreadnoughtServingEngine::new(model.clone(), 4, 32, 2, 0);
+        let mut engine_b = DreadnoughtServingEngine::new(model, 4, 32, 2, 0);
+
+        let mut draft_a = Eagle3DraftHead::new_deterministic(cfg.vocab_size, cfg.hidden_size, 3, 999);
+        let mut draft_b = Eagle3DraftHead::new_deterministic(cfg.vocab_size, cfg.hidden_size, 3, 999);
+        let spec_cfg = Eagle3Config {
+            draft_steps: 3,
+            fusion_layers: vec![0, 1, 3],
+            temperature: 0.0,
+            seed: 7,
+        };
+        let prompt = [1u32, 5, 12, 3, 27, 8];
+
+        let (toks_a, logits_a, stats_a) =
+            engine_a.serve_speculative(&prompt, 8, None, &mut draft_a, &spec_cfg);
+
+        let mut streamed = Vec::new();
+        let (toks_b, logits_b, stats_b) = engine_b.serve_speculative_streaming(
+            &prompt,
+            8,
+            None,
+            &mut draft_b,
+            &spec_cfg,
+            &mut |tok, step| streamed.push((step, tok)),
+        );
+
+        assert_eq!(toks_a, toks_b);
+        assert_eq!(fnv1a_logits_hash(&logits_a), fnv1a_logits_hash(&logits_b));
+        assert_eq!(stats_a.total_accepted, stats_b.total_accepted);
+        assert_eq!(streamed.len(), toks_b.len());
+        for (i, &(step, tok)) in streamed.iter().enumerate() {
+            assert_eq!(step, i);
+            assert_eq!(tok, toks_b[i]);
+        }
     }
 }

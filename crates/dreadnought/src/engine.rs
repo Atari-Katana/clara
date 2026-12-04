@@ -55,10 +55,21 @@ impl Engine {
     /// With all `dreadnought-*` feature flags disabled, this path is completely self-contained
     /// and deterministic.
     pub fn generate(&self, prompt: &[u32], config: &GenerationConfig) -> GenerationResult {
+        self.generate_streaming(prompt, config, &mut |_, _| {})
+    }
+
+    /// Runs autoregressive generation with `DenseKvCache`, invoking `on_token(token_id, step)`
+    /// immediately upon sampling each token (including step `0` for true TTFT measurement).
+    pub fn generate_streaming(
+        &self,
+        prompt: &[u32],
+        config: &GenerationConfig,
+        on_token: &mut (impl FnMut(u32, usize) + ?Sized),
+    ) -> GenerationResult {
         assert!(!prompt.is_empty(), "prompt must contain at least one token");
         let cfg = self.model.config();
         let mut kv = DenseKvCache::new(cfg.num_layers, cfg.num_kv_heads, cfg.head_dim);
-        self.generate_with_kv(prompt, config, &mut kv)
+        self.generate_with_kv_streaming(prompt, config, &mut kv, on_token)
     }
 
     /// Runs autoregressive generation against an arbitrary [`KvCache`] implementation.
@@ -67,6 +78,18 @@ impl Engine {
         prompt: &[u32],
         config: &GenerationConfig,
         kv: &mut dyn KvCache,
+    ) -> GenerationResult {
+        self.generate_with_kv_streaming(prompt, config, kv, &mut |_, _| {})
+    }
+
+    /// Runs autoregressive generation against an arbitrary [`KvCache`] implementation, invoking
+    /// `on_token(token_id, step)` immediately upon sampling each token (including step `0`).
+    pub fn generate_with_kv_streaming(
+        &self,
+        prompt: &[u32],
+        config: &GenerationConfig,
+        kv: &mut dyn KvCache,
+        on_token: &mut (impl FnMut(u32, usize) + ?Sized),
     ) -> GenerationResult {
         assert!(!prompt.is_empty(), "prompt must contain at least one token");
         let mut sampler = Sampler::new(config.sampling.seed);
@@ -84,6 +107,7 @@ impl Engine {
             let next_token = sampler.sample(&last_logits, &config.sampling);
             step_logits.push(last_logits);
             generated_tokens.push(next_token);
+            on_token(next_token, step);
 
             if config.eos_token_id == Some(next_token) || step + 1 == config.max_new_tokens {
                 break;
@@ -257,4 +281,41 @@ pub fn fnv1a_logits_hash(logits_per_step: &[Vec<f32>]) -> u64 {
         }
     }
     hash
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::TransformerConfig;
+    use crate::sampler::SamplingParams;
+
+    #[test]
+    fn generate_streaming_emits_token_zero_first_and_matches_generate_bit_identically() {
+        let cfg = TransformerConfig::tiny_test();
+        let model = TransformerModel::new_deterministic(cfg, 42);
+        let engine = Engine::new(model);
+        let prompt = [1u32, 5, 12, 3, 27, 8];
+        let gen_cfg = GenerationConfig {
+            max_new_tokens: 6,
+            sampling: SamplingParams::greedy(),
+            eos_token_id: None,
+        };
+
+        let baseline = engine.generate(&prompt, &gen_cfg);
+        let mut streamed = Vec::new();
+        let streaming_res = engine.generate_streaming(&prompt, &gen_cfg, &mut |tok, step| {
+            streamed.push((step, tok));
+        });
+
+        assert_eq!(streaming_res.generated_tokens, baseline.generated_tokens);
+        assert_eq!(
+            fnv1a_logits_hash(&streaming_res.step_logits),
+            fnv1a_logits_hash(&baseline.step_logits)
+        );
+        assert_eq!(streamed.len(), baseline.generated_tokens.len());
+        for (i, &(step, tok)) in streamed.iter().enumerate() {
+            assert_eq!(step, i);
+            assert_eq!(tok, baseline.generated_tokens[i]);
+        }
+    }
 }
