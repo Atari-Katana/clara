@@ -100,6 +100,28 @@ impl Engine {
             step_logits,
         }
     }
+
+    /// Runs autoregressive generation with a RotorQuant-compressed KV cache.
+    #[cfg(feature = "dreadnought-rotorquant")]
+    pub fn generate_with_rotorquant(
+        &self,
+        prompt: &[u32],
+        config: &GenerationConfig,
+        mode: dreadnought_rotorquant::Mode,
+        rotor_seed: u64,
+    ) -> (GenerationResult, f64) {
+        let cfg = self.model.config();
+        let mut kv = crate::kv::RotorQuantKvCache::new(
+            cfg.num_layers,
+            cfg.num_kv_heads,
+            cfg.head_dim,
+            mode,
+            rotor_seed,
+        );
+        let res = self.generate_with_kv(prompt, config, &mut kv);
+        let ratio = kv.compression_ratio();
+        (res, ratio)
+    }
 }
 
 /// Computes perplexity `exp(-mean(ln(p(target_token))))` over aligned logit steps.

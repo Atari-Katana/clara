@@ -7,6 +7,8 @@ description = "Dreadnought: 100% pure-Rust LLM inference engine"
 [features]
 default = []
 dreadnought-sglang-core = ["dep:dreadnought-core"]
+dreadnought-rotorquant = ["dep:dreadnought-rotorquant"]
 
 [dependencies]
 dreadnought-core = { path = "../dreadnought-core", optional = true }
+dreadnought-rotorquant = { path = "../dreadnought-rotorquant", optional = true }
