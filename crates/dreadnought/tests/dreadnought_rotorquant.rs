@@ -94,6 +94,31 @@ fn dreadnought_rotorquant_planar_vs_fp32_ppl_and_compression() {
         (ppl_rq4_p - ppl_fp32).abs() < (ppl_rq3_p - ppl_fp32).abs(),
         "expected smaller PPL delta for rq4_planar than rq3_planar"
     );
+
+    // Evaluate IsoQuant 4D quaternion modes on the same fixed sequence
+    let (logits_3i, ratio3_i) = eval_fixed_sequence(Mode::Rq3Iso);
+    let ppl_rq3_i = compute_perplexity(&logits_3i, &fp32.generated_tokens);
+    let cos3_i = mean_logit_cosine(&fp32.step_logits, &logits_3i);
+
+    let (logits_4i, ratio4_i) = eval_fixed_sequence(Mode::Rq4Iso);
+    let ppl_rq4_i = compute_perplexity(&logits_4i, &fp32.generated_tokens);
+    let cos4_i = mean_logit_cosine(&fp32.step_logits, &logits_4i);
+
+    eprintln!(
+        "Dreadnought RotorQuant Iso    | fp32_ppl={ppl_fp32:.4} | rq3_iso:    ppl={ppl_rq3_i:.4} delta={:+.4} cos={cos3_i:.5} ratio={ratio3_i:.2}x | rq4_iso:    ppl={ppl_rq4_i:.4} delta={:+.4} cos={cos4_i:.5} ratio={ratio4_i:.2}x",
+        ppl_rq3_i - ppl_fp32,
+        ppl_rq4_i - ppl_fp32,
+    );
+
+    assert!(ratio3_i > 2.5);
+    assert!(ratio4_i > 2.0);
+    assert!(cos3_i > 0.90, "rq3_iso logit cosine too low: {cos3_i}");
+    assert!(cos4_i > 0.96, "rq4_iso logit cosine too low: {cos4_i}");
+    assert!(cos4_i >= cos3_i);
+    assert!(
+        (ppl_rq4_i - ppl_fp32).abs() < (ppl_rq3_i - ppl_fp32).abs(),
+        "expected smaller PPL delta for rq4_iso than rq3_iso"
+    );
 }
 
 #[test]

@@ -1,6 +1,7 @@
 //! `dreadnought-rotorquant`: Data-oblivious RotorQuant KV-cache compression.
 
 pub mod codebook;
+pub mod iso;
 pub mod planar;
 
 /// Supported RotorQuant KV-cache compression modes (selected at runtime).
@@ -83,7 +84,7 @@ impl RotorQuantizer {
                 planar::rotate_forward(input, self.seed, &mut rotated);
             }
             Mode::Rq3Iso | Mode::Rq4Iso => {
-                unimplemented!("IsoQuant modes will be added in Step B2");
+                iso::rotate_forward(input, self.seed, &mut rotated);
             }
         }
         let (scale, packed) = codebook::quantize_rotated(&rotated, self.mode.bits_per_element());
@@ -110,7 +111,7 @@ impl RotorQuantizer {
                 planar::rotate_inverse(&rotated, self.seed, out);
             }
             Mode::Rq3Iso | Mode::Rq4Iso => {
-                unimplemented!("IsoQuant modes will be added in Step B2");
+                iso::rotate_inverse(&rotated, self.seed, out);
             }
         }
     }
@@ -219,5 +220,55 @@ mod tests {
         assert!(sim4 > 0.99, "Rq4Planar cosine too low: {sim4}");
         assert!(sim4 > sim3);
         assert!(q3.compressed_bytes() < q4.compressed_bytes());
+    }
+
+    #[test]
+    fn iso_quaternion_orthogonality_and_round_trip() {
+        for dim in [5usize, 6, 7, 16, 64] {
+            let seed = 0x150_90A4;
+            let mut r = vec![vec![0.0f32; dim]; dim];
+            for col in 0..dim {
+                let mut e = vec![0.0f32; dim];
+                e[col] = 1.0;
+                iso::rotate_forward(&e, seed, &mut r[col]);
+            }
+            let mut max_err = 0.0f32;
+            for i in 0..dim {
+                for j in 0..dim {
+                    let dot: f32 = (0..dim).map(|k| r[i][k] * r[j][k]).sum();
+                    let expected = if i == j { 1.0 } else { 0.0 };
+                    max_err = max_err.max((dot - expected).abs());
+                }
+            }
+            assert!(max_err < 1e-5, "SO(4) orthogonality error for dim={dim}: {max_err}");
+
+            let x: Vec<f32> = (0..dim).map(|i| (i as f32 * 0.41).cos()).collect();
+            let mut y = vec![0.0f32; dim];
+            let mut x_rec = vec![0.0f32; dim];
+            iso::rotate_forward(&x, seed, &mut y);
+            iso::rotate_inverse(&y, seed, &mut x_rec);
+            for (a, b) in x.iter().zip(x_rec.iter()) {
+                assert!((a - b).abs() < 1e-5, "round-trip mismatch dim={dim}: {a} vs {b}");
+            }
+        }
+    }
+
+    #[test]
+    fn iso_quantize_fidelity_and_outlier_spreading() {
+        // Spiky outlier vector: 4D quaternion mixing spreads energy across 4 coordinates vs 2
+        let mut spiky = vec![0.05f32; 64];
+        for i in (0..64).step_by(4) {
+            spiky[i] = 5.0;
+        }
+        let d_planar = dequantize(&quantize(&spiky, Mode::Rq3Planar, 99), 99);
+        let d_iso3 = dequantize(&quantize(&spiky, Mode::Rq3Iso, 99), 99);
+        let d_iso4 = dequantize(&quantize(&spiky, Mode::Rq4Iso, 99), 99);
+
+        let sim_p3 = cosine_sim(&spiky, &d_planar);
+        let sim_i3 = cosine_sim(&spiky, &d_iso3);
+        let sim_i4 = cosine_sim(&spiky, &d_iso4);
+        assert!(sim_i3 > sim_p3, "expected Rq3Iso ({sim_i3}) > Rq3Planar ({sim_p3}) on spiky input");
+        assert!(sim_i4 > sim_i3);
+        assert!(sim_i4 > 0.99);
     }
 }
