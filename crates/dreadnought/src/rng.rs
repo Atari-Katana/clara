@@ -36,3 +36,23 @@ impl Rng {
         (r * theta.cos()) as f32
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rng_is_deterministic_and_within_unit_bounds() {
+        let mut a = Rng::new(12345);
+        let mut b = Rng::new(12345);
+        for _ in 0..256 {
+            assert_eq!(a.next_u64(), b.next_u64());
+            let u = a.next_f32_unit();
+            assert_eq!(u, b.next_f32_unit());
+            assert!((0.0..1.0).contains(&u), "unit sample out of [0, 1): {u}");
+            let z = a.next_normal_f32();
+            assert_eq!(z, b.next_normal_f32());
+            assert!(z.is_finite(), "normal sample must be finite, got {z}");
+        }
+    }
+}

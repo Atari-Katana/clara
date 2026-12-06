@@ -109,6 +109,30 @@ impl<C: PageCodec> Scheduler<C> {
         !self.waiting.is_empty() || !self.running.is_empty()
     }
 
+    fn reserved_running_pages(&self) -> usize {
+        let page_size = self.cfg.page_size;
+        self.running
+            .iter()
+            .map(|&id| {
+                let req = &self.requests[id.0 as usize];
+                let max_kv_tokens = req.prompt_tokens.len() + req.max_new_tokens.saturating_sub(1);
+                let max_pages = max_kv_tokens.div_ceil(page_size);
+                let allocated = req.kv_state.as_ref().map_or(0, |kv| kv.pages().len());
+                max_pages.saturating_sub(allocated)
+            })
+            .sum()
+    }
+
+    /// Evicts unlocked pages from `RadixCache` until at least `needed_free` pages are free
+    /// (or no evictable pages remain), returning the number of pages freed.
+    pub fn evict_for_pages(&mut self, needed_free: usize) -> usize {
+        if self.pool.free_pages() >= needed_free {
+            return 0;
+        }
+        let deficit = needed_free - self.pool.free_pages();
+        self.radix.evict(deficit, &mut self.pool)
+    }
+
     /// Admits waiting requests up to `max_batch_size`, matching prefixes and evicting if needed.
     pub fn admit_waiting(&mut self) -> Vec<RequestId> {
         let mut admitted = Vec::new();
@@ -120,33 +144,39 @@ impl<C: PageCodec> Scheduler<C> {
             let max_new = self.requests[req_id.0 as usize].max_new_tokens;
             let page_size = self.cfg.page_size;
 
-            let mut matched = {
-                let prompt = &self.requests[req_id.0 as usize].prompt_tokens;
-                self.radix.match_prefix(prompt)
-            };
-
             // Always run at least the final prompt token to obtain initial logits.
             let max_usable_tokens = ((prompt_len - 1) / page_size) * page_size;
-            if matched.matched_tokens > max_usable_tokens {
-                let keep_pages = max_usable_tokens / page_size;
-                matched.matched_tokens = max_usable_tokens;
-                matched.matched_pages.truncate(keep_pages);
-            }
+            let matched = {
+                let prompt = &self.requests[req_id.0 as usize].prompt_tokens[..max_usable_tokens];
+                self.radix.match_prefix_without_stats(prompt)
+            };
 
-            let remaining_tokens = (prompt_len - matched.matched_tokens) + max_new;
-            let needed_new_pages = remaining_tokens.div_ceil(page_size).max(1);
-            if self.pool.free_pages() < needed_new_pages {
-                let deficit = needed_new_pages - self.pool.free_pages();
-                let _ = self.radix.evict(deficit, &mut self.pool);
-            }
+            // Lock matched prefix BEFORE evicting so matched pages cannot be evicted underneath.
+            self.radix.inc_lock_ref(matched.last_node);
 
-            if self.pool.free_pages() < (prompt_len - matched.matched_tokens).div_ceil(page_size) {
-                // Defer admission until running requests free pages.
+            let prefill_pages = (prompt_len - matched.matched_tokens).div_ceil(page_size);
+            let max_kv_tokens = prompt_len + max_new.saturating_sub(1);
+            let needed_new_pages = max_kv_tokens
+                .div_ceil(page_size)
+                .saturating_sub(matched.matched_pages.len())
+                .max(prefill_pages);
+            let reserved_running = self.reserved_running_pages();
+            let evict_target = reserved_running + needed_new_pages;
+            self.evict_for_pages(evict_target);
+
+            let required_free = if self.running.is_empty() {
+                prefill_pages
+            } else {
+                evict_target
+            };
+            if self.pool.free_pages() < required_free {
+                // Defer admission until running requests free pages; release the speculative lock.
+                self.radix.dec_lock_ref(matched.last_node);
                 break;
             }
 
             self.waiting.pop_front();
-            self.radix.inc_lock_ref(matched.last_node);
+            self.radix.record_lookup(matched.matched_tokens > 0);
 
             let kv_state = SequenceKvState::from_matched_prefix(
                 matched.matched_pages,
@@ -168,7 +198,7 @@ impl<C: PageCodec> Scheduler<C> {
         admitted
     }
 
-    /// Marks `req_id` finished, inserts its full token sequence into `RadixCache`, and releases locks.
+    /// Marks `req_id` finished, inserts its committed token sequence into `RadixCache`, and releases locks.
     pub fn finish_request(&mut self, req_id: RequestId) {
         self.running.retain(|&id| id != req_id);
         let idx = req_id.0 as usize;
@@ -179,6 +209,7 @@ impl<C: PageCodec> Scheduler<C> {
         if let Some(mut kv) = self.requests[idx].kv_state.take() {
             let mut full_tokens = self.requests[idx].prompt_tokens.clone();
             full_tokens.extend_from_slice(&self.requests[idx].generated_tokens);
+            full_tokens.truncate(kv.len());
             let _ = self
                 .radix
                 .insert(&full_tokens, kv.pages(), &mut self.pool);

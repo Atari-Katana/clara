@@ -1,0 +1,16 @@
+[package]
+name = "clara-gui"
+version.workspace = true
+edition = "2024"
+license.workspace = true
+description = "Native GPUI desktop interface for Clara's Soul and Dreadnought"
+
+[dependencies]
+clara-soul = { path = "../clara-soul" }
+dreadnought-rotorquant = { path = "../dreadnought-rotorquant" }
+gpui = "0.2.2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "time"] }
+tracing = { version = "0.1", default-features = false, features = ["std"] }
+unicode-segmentation = "1"

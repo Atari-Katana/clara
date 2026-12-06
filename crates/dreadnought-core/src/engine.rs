@@ -2,7 +2,7 @@
 
 use crate::kv_cache::{DensePageCodec, PageCodec, PageConfig, PagedLayerAccess, PagedSequenceView};
 use crate::sampler::{BatchSampler, SamplingConfig};
-use crate::scheduler::{GenerationRequest, RequestId, Scheduler, SchedulerConfig};
+use crate::scheduler::{GenerationRequest, RequestId, RequestStatus, Scheduler, SchedulerConfig};
 use crate::ENGINE_NAME;
 
 /// Model backend contract consumed by [`ServingEngine`].
@@ -84,6 +84,11 @@ impl<B: ServingModelBackend, C: PageCodec> ServingEngine<B, C> {
         &mut self.scheduler
     }
 
+    /// Splits borrows to the immutable model backend and mutable scheduler without cloning `B`.
+    pub fn split_backend_and_scheduler(&mut self) -> (&B, &mut Scheduler<C>) {
+        (&self.backend, &mut self.scheduler)
+    }
+
     /// Enqueues a request into the continuous-batching scheduler.
     pub fn enqueue(
         &mut self,
@@ -107,6 +112,21 @@ impl<B: ServingModelBackend, C: PageCodec> ServingEngine<B, C> {
 
             let mut to_finish = Vec::new();
             for req_id in active_ids {
+                let step_new_pages = {
+                    let req = self.scheduler.request(req_id);
+                    let cur_len = req.kv_state.as_ref().expect("running req must have kv").len();
+                    let step_tokens = if req.pending_prefill.is_empty() {
+                        1
+                    } else {
+                        req.pending_prefill.len()
+                    };
+                    let page_size = self.scheduler.pool().config().page_size;
+                    (cur_len + step_tokens).div_ceil(page_size) - cur_len.div_ceil(page_size)
+                };
+                if step_new_pages > 0 {
+                    self.scheduler.evict_for_pages(step_new_pages);
+                }
+
                 let next_logits = {
                     let (pool, requests) = self.scheduler.split_pool_and_requests();
                     let req = &mut requests[req_id.0 as usize];
@@ -157,6 +177,12 @@ impl<B: ServingModelBackend, C: PageCodec> ServingEngine<B, C> {
 
     /// Returns serving metrics attributed to Dreadnought.
     pub fn metrics(&self) -> ServingMetrics {
+        let requests_completed = self
+            .scheduler
+            .requests()
+            .iter()
+            .filter(|r| r.status == RequestStatus::Finished)
+            .count();
         let total_generated_tokens = self
             .scheduler
             .requests()
@@ -165,7 +191,7 @@ impl<B: ServingModelBackend, C: PageCodec> ServingEngine<B, C> {
             .sum();
         ServingMetrics {
             engine: ENGINE_NAME,
-            requests_completed: self.scheduler.requests().len(),
+            requests_completed,
             total_generated_tokens,
             prefix_cache_hits: self.scheduler.radix().prefix_hits(),
             prefix_cache_lookups: self.scheduler.radix().prefix_lookups(),

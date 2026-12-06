@@ -1,9 +1,9 @@
 //! Durable SQLite + FTS5 storage and versioned migrations for Clara's soul.
 
 use std::path::Path;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection, ErrorCode, OptionalExtension, TransactionBehavior};
 
 /// Errors from SQLite / FTS5 persistence operations.
 #[derive(Debug)]
@@ -31,6 +31,46 @@ impl From<rusqlite::Error> for StorageError {
     }
 }
 
+fn ensure_parent_dir(path: &Path) -> Result<(), StorageError> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| StorageError::Migration(format!("create parent dir: {e}")))?;
+        }
+    }
+    Ok(())
+}
+
+fn is_sqlite_busy(err: &rusqlite::Error) -> bool {
+    matches!(
+        err,
+        rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error {
+                code: ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked,
+                ..
+            },
+            _,
+        )
+    )
+}
+
+/// Retries transient SQLite lock contention (`SQLITE_BUSY` / `SQLITE_LOCKED`) that SQLite
+/// can return immediately without invoking `busy_timeout` during concurrent WAL setup.
+fn retry_on_busy<T>(mut op: impl FnMut() -> Result<T, rusqlite::Error>) -> Result<T, StorageError> {
+    let deadline = Instant::now() + Duration::from_millis(5000);
+    let mut backoff_ms = 2u64;
+    loop {
+        match op() {
+            Ok(val) => return Ok(val),
+            Err(err) if is_sqlite_busy(&err) && Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(backoff_ms));
+                backoff_ms = (backoff_ms * 2).min(25);
+            }
+            Err(err) => return Err(StorageError::Sql(err)),
+        }
+    }
+}
+
 /// Authoritative SQLite store backing Clara's 4 memory layers, library chunks, beacons, and outbox.
 pub struct SoulStore {
     conn: Connection,
@@ -39,12 +79,10 @@ pub struct SoulStore {
 impl SoulStore {
     /// Opens or creates a durable SQLite database at `path` and runs pending migrations.
     pub fn open(path: &Path) -> Result<Self, StorageError> {
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)
-                .map_err(|e| StorageError::Migration(format!("create parent dir: {e}")))?;
-        }
+        ensure_parent_dir(path)?;
         let conn = Connection::open(path)?;
-        conn.pragma_update(None, "journal_mode", "WAL")?;
+        conn.busy_timeout(Duration::from_millis(5000))?;
+        retry_on_busy(|| conn.pragma_update(None, "journal_mode", "WAL"))?;
         Self::init_conn(conn)
     }
 
@@ -57,7 +95,7 @@ impl SoulStore {
     fn init_conn(conn: Connection) -> Result<Self, StorageError> {
         conn.pragma_update(None, "foreign_keys", "ON")?;
         conn.pragma_update(None, "synchronous", "NORMAL")?;
-        conn.busy_timeout(std::time::Duration::from_millis(5000))?;
+        conn.busy_timeout(Duration::from_millis(5000))?;
         let mut store = Self { conn };
         store.migrate()?;
         Ok(store)
@@ -93,16 +131,27 @@ impl SoulStore {
 
     /// Runs nondestructive forward migrations (`v1` core schema, `v2` verification & beacons).
     fn migrate(&mut self) -> Result<(), StorageError> {
-        self.conn.execute_batch(
+        retry_on_busy(|| self.migrate_once())
+    }
+
+    fn migrate_once(&mut self) -> Result<(), rusqlite::Error> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute_batch(
             "CREATE TABLE IF NOT EXISTS schema_migrations (
                 version INTEGER PRIMARY KEY,
                 applied_at INTEGER NOT NULL
             );",
         )?;
 
-        let current = self.schema_version()?;
+        let current: i64 = tx
+            .query_row("SELECT MAX(version) FROM schema_migrations", [], |r| r.get(0))
+            .optional()?
+            .flatten()
+            .unwrap_or(0);
+
         if current < 1 {
-            let tx = self.conn.transaction()?;
             tx.execute_batch(
                 "CREATE TABLE IF NOT EXISTS sessions (
                     session_id TEXT PRIMARY KEY,
@@ -222,11 +271,9 @@ impl SoulStore {
                 "INSERT INTO schema_migrations(version, applied_at) VALUES (1, ?1)",
                 params![Self::now_secs()],
             )?;
-            tx.commit()?;
         }
 
         if current < 2 {
-            let tx = self.conn.transaction()?;
             tx.execute_batch(
                 "CREATE TABLE IF NOT EXISTS recall_beacons (
                     id TEXT PRIMARY KEY,
@@ -264,9 +311,9 @@ impl SoulStore {
                 "INSERT INTO schema_migrations(version, applied_at) VALUES (2, ?1)",
                 params![Self::now_secs()],
             )?;
-            tx.commit()?;
         }
 
+        tx.commit()?;
         Ok(())
     }
 
@@ -346,5 +393,46 @@ mod tests {
         assert!(!q.contains("NEAR/2"));
         assert!(q.contains("\"RTX\""));
         assert!(q.contains("\"5060\""));
+    }
+
+    #[test]
+    fn ensure_parent_dir_handles_bare_relative_empty_and_nested_paths() {
+        ensure_parent_dir(Path::new("soul.db")).unwrap();
+        ensure_parent_dir(Path::new("")).unwrap();
+
+        let nested_root = std::env::temp_dir().join(format!(
+            "clara_storage_parent_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&nested_root);
+        let db_file = nested_root.join("sub").join("soul.db");
+        ensure_parent_dir(&db_file).unwrap();
+        assert!(nested_root.join("sub").is_dir());
+        let _ = std::fs::remove_dir_all(&nested_root);
+    }
+
+    #[test]
+    fn retry_on_busy_retries_transient_busy_and_propagates_other_errors() {
+        let mut attempts = 0usize;
+        let ok = retry_on_busy(|| {
+            attempts += 1;
+            if attempts < 3 {
+                Err(rusqlite::Error::SqliteFailure(
+                    rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_BUSY),
+                    Some("database is locked".into()),
+                ))
+            } else {
+                Ok(42usize)
+            }
+        })
+        .unwrap();
+        assert_eq!(ok, 42);
+        assert_eq!(attempts, 3);
+
+        let err = retry_on_busy::<()>(|| Err(rusqlite::Error::QueryReturnedNoRows)).unwrap_err();
+        assert!(matches!(
+            err,
+            StorageError::Sql(rusqlite::Error::QueryReturnedNoRows)
+        ));
     }
 }

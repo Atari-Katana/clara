@@ -1,6 +1,7 @@
 #![cfg(feature = "dreadnought-spec")]
 
 use dreadnought::engine::{fnv1a_logits_hash, Engine, GenerationConfig};
+use dreadnought::kv::{DenseKvCache, KvCache};
 use dreadnought::model::{TransformerConfig, TransformerModel};
 use dreadnought::sampler::SamplingParams;
 use dreadnought_spec::eagle3::{
@@ -171,4 +172,80 @@ fn dreadnought_spec_stochastic_generation_valid_tokens() {
     for &tok in &spec_out.generated_tokens {
         assert!((tok as usize) < cfg.vocab_size);
     }
+}
+
+#[test]
+fn dreadnought_spec_with_kv_rollback_leaves_exact_seq_len_and_continuation() {
+    let cfg = TransformerConfig::tiny_test();
+    let model = TransformerModel::new_deterministic(cfg.clone(), 42);
+    let engine = Engine::new(model);
+    let prompt = [1u32, 5, 12, 3, 27, 8];
+    let gen_cfg = GenerationConfig {
+        max_new_tokens: 12,
+        sampling: SamplingParams::greedy(),
+        eos_token_id: None,
+    };
+
+    let mut kv_base = DenseKvCache::new(cfg.num_layers, cfg.num_kv_heads, cfg.head_dim);
+    let baseline = engine.generate_with_kv(&prompt, &gen_cfg, &mut kv_base);
+
+    let mut kv_spec = DenseKvCache::new(cfg.num_layers, cfg.num_kv_heads, cfg.head_dim);
+    let mut draft = Eagle3DraftHead::new_deterministic(cfg.vocab_size, cfg.hidden_size, 3, 999);
+    let spec_cfg = Eagle3Config {
+        draft_steps: 4,
+        fusion_layers: vec![0, 1, 3],
+        temperature: 0.0,
+        seed: 7,
+    };
+    let (spec_out, stats) =
+        engine.generate_speculative_with_kv(&prompt, &gen_cfg, &mut kv_spec, &mut draft, &spec_cfg);
+
+    assert_eq!(spec_out.generated_tokens, baseline.generated_tokens);
+    assert_eq!(
+        fnv1a_logits_hash(&spec_out.step_logits),
+        fnv1a_logits_hash(&baseline.step_logits)
+    );
+    assert!(stats.verify_rounds > 0);
+    assert_eq!(kv_spec.seq_len(), prompt.len() + gen_cfg.max_new_tokens - 1);
+    assert_eq!(kv_spec.seq_len(), kv_base.seq_len());
+
+    let last_tok = *baseline.generated_tokens.last().unwrap();
+    let cont_pos = prompt.len() + gen_cfg.max_new_tokens - 1;
+    let next_base = engine.model().forward_token(last_tok, cont_pos, &mut kv_base);
+    let next_spec = engine.model().forward_token(last_tok, cont_pos, &mut kv_spec);
+    assert_eq!(
+        fnv1a_logits_hash(&[next_spec]),
+        fnv1a_logits_hash(&[next_base])
+    );
+}
+
+#[test]
+fn dreadnought_spec_eos_token_stops_identically_to_baseline() {
+    let cfg = TransformerConfig::tiny_test();
+    let model = TransformerModel::new_deterministic(cfg.clone(), 42);
+    let engine = Engine::new(model);
+    let prompt = [1u32, 5, 12, 3, 27, 8];
+    let gen_cfg = GenerationConfig {
+        max_new_tokens: 12,
+        sampling: SamplingParams::greedy(),
+        eos_token_id: Some(57),
+    };
+
+    let baseline = engine.generate(&prompt, &gen_cfg);
+    assert_eq!(baseline.generated_tokens, vec![101, 29, 92, 27, 57]);
+
+    let mut draft = Eagle3DraftHead::new_deterministic(cfg.vocab_size, cfg.hidden_size, 3, 999);
+    let spec_cfg = Eagle3Config {
+        draft_steps: 4,
+        fusion_layers: vec![0, 1, 3],
+        temperature: 0.0,
+        seed: 7,
+    };
+    let (spec_out, _stats) = engine.generate_speculative(&prompt, &gen_cfg, &mut draft, &spec_cfg);
+
+    assert_eq!(spec_out.generated_tokens, baseline.generated_tokens);
+    assert_eq!(
+        fnv1a_logits_hash(&spec_out.step_logits),
+        fnv1a_logits_hash(&baseline.step_logits)
+    );
 }

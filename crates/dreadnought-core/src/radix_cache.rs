@@ -82,7 +82,21 @@ impl RadixCache {
 
     /// Finds the longest page-aligned prefix match for `tokens`, splitting edges if needed.
     pub fn match_prefix(&mut self, tokens: &[u32]) -> PrefixMatch {
+        self.match_prefix_inner(tokens, true)
+    }
+
+    pub(crate) fn match_prefix_without_stats(&mut self, tokens: &[u32]) -> PrefixMatch {
+        self.match_prefix_inner(tokens, false)
+    }
+
+    pub(crate) fn record_lookup(&mut self, hit: bool) {
         self.prefix_lookups += 1;
+        if hit {
+            self.prefix_hits += 1;
+        }
+    }
+
+    fn match_prefix_inner(&mut self, tokens: &[u32], record_stats: bool) -> PrefixMatch {
         let full_blocks = tokens.len() / self.page_size;
         let aligned = &tokens[..full_blocks * self.page_size];
 
@@ -113,8 +127,8 @@ impl RadixCache {
             offset += child_blocks * self.page_size;
         }
 
-        if offset > 0 {
-            self.prefix_hits += 1;
+        if record_stats {
+            self.record_lookup(offset > 0);
         }
 
         PrefixMatch {
@@ -239,8 +253,9 @@ impl RadixCache {
             }
             self.cached_pages -= pages.len();
             for pid in pages {
+                let free_before = pool.free_pages();
                 let _ = pool.dec_ref(pid);
-                freed += 1;
+                freed += pool.free_pages().saturating_sub(free_before);
             }
         }
         freed

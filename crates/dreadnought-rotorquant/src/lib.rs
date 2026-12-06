@@ -271,4 +271,141 @@ mod tests {
         assert!(sim_i4 > sim_i3);
         assert!(sim_i4 > 0.99);
     }
+
+    #[test]
+    fn quantize_large_and_small_magnitudes_without_overflow_or_zeroing() {
+        let base: Vec<f32> = (0..64)
+            .map(|i| (i as f32 * 0.61).sin() + (i as f32 * 1.13).cos() * 0.5)
+            .collect();
+
+        for scale_factor in [1e20f32, 1e-15f32] {
+            let scaled: Vec<f32> = base.iter().map(|&v| v * scale_factor).collect();
+            for mode in [
+                Mode::Rq3Planar,
+                Mode::Rq4Planar,
+                Mode::Rq3Iso,
+                Mode::Rq4Iso,
+            ] {
+                let qv = quantize(&scaled, mode, 0xCAFE);
+                assert!(
+                    qv.scale.is_finite() && qv.scale > 0.0,
+                    "unexpected scale {} for mode={mode:?} factor={scale_factor:e}",
+                    qv.scale
+                );
+                let rec = dequantize(&qv, 0xCAFE);
+                assert!(rec.iter().all(|v| v.is_finite()));
+                // Compare cosine similarity in normalized space to avoid f32 dot overflow at 1e20.
+                let norm_in: Vec<f32> = scaled.iter().map(|&v| v / scale_factor).collect();
+                let norm_rec: Vec<f32> = rec.iter().map(|&v| v / scale_factor).collect();
+                let sim = cosine_sim(&norm_in, &norm_rec);
+                assert!(
+                    sim > 0.94,
+                    "cosine too low ({sim}) for mode={mode:?} factor={scale_factor:e}"
+                );
+            }
+        }
+
+        // Non-finite inputs propagate NaN rather than flipping +Inf to -Inf.
+        let with_inf = [f32::INFINITY, 1.0, 2.0, 3.0];
+        let (s_inf, p_inf) = codebook::quantize_rotated(&with_inf, 3);
+        assert!(s_inf.is_nan());
+        let mut out_inf = [0.0f32; 4];
+        codebook::dequantize_rotated(s_inf, &p_inf, 3, &mut out_inf);
+        assert!(out_inf.iter().all(|v| v.is_nan()));
+    }
+
+    #[test]
+    fn boundary_dims_rotations_and_quantizer_round_trip() {
+        let all_modes = [
+            Mode::Rq3Planar,
+            Mode::Rq4Planar,
+            Mode::Rq3Iso,
+            Mode::Rq4Iso,
+        ];
+        assert_eq!(Mode::Rq3Planar.name(), "rq3_planar");
+        assert_eq!(Mode::Rq4Planar.name(), "rq4_planar");
+        assert_eq!(Mode::Rq3Iso.name(), "rq3_iso");
+        assert_eq!(Mode::Rq4Iso.name(), "rq4_iso");
+        assert_eq!(Mode::Rq3Planar.bits_per_element(), 3);
+        assert_eq!(Mode::Rq4Planar.bits_per_element(), 4);
+        assert_eq!(Mode::Rq3Iso.bits_per_element(), 3);
+        assert_eq!(Mode::Rq4Iso.bits_per_element(), 4);
+
+        for dim in [0usize, 1, 2, 3, 4] {
+            let x: Vec<f32> = (0..dim).map(|i| (i as f32 + 1.0) * 0.5).collect();
+            let mut y = vec![0.0f32; dim];
+            let mut x_rec = vec![0.0f32; dim];
+
+            planar::rotate_forward(&x, 123, &mut y);
+            planar::rotate_inverse(&y, 123, &mut x_rec);
+            for (a, b) in x.iter().zip(x_rec.iter()) {
+                assert!((a - b).abs() < 1e-6);
+            }
+
+            iso::rotate_forward(&x, 123, &mut y);
+            iso::rotate_inverse(&y, 123, &mut x_rec);
+            for (a, b) in x.iter().zip(x_rec.iter()) {
+                assert!((a - b).abs() < 1e-5);
+            }
+
+            for mode in all_modes {
+                let rq = RotorQuantizer::new(mode, 123);
+                assert_eq!(rq.mode(), mode);
+                assert_eq!(rq.seed(), 123);
+                let qv = rq.quantize(&x);
+                assert_eq!(qv.dim, dim);
+                let dec = rq.dequantize_vec(&qv);
+                assert_eq!(dec.len(), dim);
+                assert!(dec.iter().all(|v| v.is_finite()));
+                if dim > 0 {
+                    assert!(cosine_sim(&x, &dec) > 0.85, "dim={dim} mode={mode:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "unsupported RotorQuant bit width")]
+    fn quantize_rotated_rejects_invalid_bits() {
+        let _ = codebook::quantize_rotated(&[1.0, 2.0, 3.0, 4.0], 5);
+    }
+
+    #[test]
+    #[should_panic(expected = "unsupported RotorQuant bit width")]
+    fn dequantize_rotated_rejects_invalid_bits() {
+        let mut out = [0.0f32; 4];
+        codebook::dequantize_rotated(1.0, &[0u8; 2], 0, &mut out);
+    }
+
+    #[test]
+    #[should_panic(expected = "3-bit packed buffer too short")]
+    fn unpack_3bit_rejects_truncated_buffer() {
+        let mut out = [0u8; 4];
+        codebook::unpack_3bit(&[0u8; 1], 4, &mut out);
+    }
+
+    #[test]
+    #[should_panic(expected = "4-bit packed buffer too short")]
+    fn unpack_4bit_rejects_truncated_buffer() {
+        let mut out = [0u8; 4];
+        codebook::unpack_4bit(&[0u8; 1], 4, &mut out);
+    }
+
+    #[test]
+    #[should_panic(expected = "centers must not be empty")]
+    fn nearest_index_rejects_empty_centers() {
+        let _ = codebook::nearest_index(0.0, &[]);
+    }
+
+    #[test]
+    fn nearest_index_handles_infinities() {
+        assert_eq!(
+            codebook::nearest_index(f32::INFINITY, &codebook::CENTERS_3BIT),
+            (codebook::CENTERS_3BIT.len() - 1) as u8
+        );
+        assert_eq!(
+            codebook::nearest_index(f32::NEG_INFINITY, &codebook::CENTERS_3BIT),
+            0
+        );
+    }
 }

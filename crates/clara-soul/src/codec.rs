@@ -83,6 +83,22 @@ pub fn encode_record(
     min_compress_bytes: usize,
     force_raw: bool,
 ) -> (Vec<u8>, CodecTimings) {
+    try_encode_record(record_id, sequence, payload, min_compress_bytes, force_raw)
+        .expect("payload exceeds u32 envelope limit")
+}
+
+/// Fallibly encodes `payload` into a v1 integrity-checked `CLZ4` envelope.
+pub fn try_encode_record(
+    record_id: u64,
+    sequence: u64,
+    payload: &[u8],
+    min_compress_bytes: usize,
+    force_raw: bool,
+) -> Result<(Vec<u8>, CodecTimings), CodecError> {
+    let payload_u32 = u32::try_from(payload.len()).map_err(|_| CodecError::Oversized {
+        requested: payload.len(),
+        limit: u32::MAX as usize,
+    })?;
     let t0 = Instant::now();
     let digest: [u8; 32] = Sha256::digest(payload).into();
 
@@ -96,6 +112,10 @@ pub fn encode_record(
             (EnvelopeCodec::Raw, payload.to_vec())
         }
     };
+    let body_u32 = u32::try_from(body.len()).map_err(|_| CodecError::Oversized {
+        requested: body.len(),
+        limit: u32::MAX as usize,
+    })?;
     let compress_us = t0.elapsed().as_micros() as u64;
 
     let mut out = Vec::with_capacity(HEADER_V1_LEN + body.len());
@@ -104,8 +124,8 @@ pub fn encode_record(
     out.push(codec as u8);
     out.extend_from_slice(&record_id.to_le_bytes());
     out.extend_from_slice(&sequence.to_le_bytes());
-    out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
-    out.extend_from_slice(&(body.len() as u32).to_le_bytes());
+    out.extend_from_slice(&payload_u32.to_le_bytes());
+    out.extend_from_slice(&body_u32.to_le_bytes());
     out.extend_from_slice(&digest);
     out.extend_from_slice(&body);
 
@@ -115,19 +135,32 @@ pub fn encode_record(
         stored_bytes: out.len(),
         ..CodecTimings::default()
     };
-    (out, timings)
+    Ok((out, timings))
 }
 
 /// Encodes a legacy `CLZ0` v0 raw envelope (used to test backward-compatible migration/decoding).
 pub fn encode_legacy_v0(record_id: u64, sequence: u64, payload: &[u8]) -> Vec<u8> {
+    try_encode_legacy_v0(record_id, sequence, payload).expect("payload exceeds u32 envelope limit")
+}
+
+/// Fallibly encodes a legacy `CLZ0` v0 raw envelope.
+pub fn try_encode_legacy_v0(
+    record_id: u64,
+    sequence: u64,
+    payload: &[u8],
+) -> Result<Vec<u8>, CodecError> {
+    let payload_u32 = u32::try_from(payload.len()).map_err(|_| CodecError::Oversized {
+        requested: payload.len(),
+        limit: u32::MAX as usize,
+    })?;
     let mut out = Vec::with_capacity(HEADER_V0_LEN + payload.len());
     out.extend_from_slice(&MAGIC_V0);
     out.extend_from_slice(&0u16.to_le_bytes());
     out.extend_from_slice(&record_id.to_le_bytes());
     out.extend_from_slice(&sequence.to_le_bytes());
-    out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+    out.extend_from_slice(&payload_u32.to_le_bytes());
     out.extend_from_slice(payload);
-    out
+    Ok(out)
 }
 
 /// Decodes and validates a `CLZ4` (v1) or legacy `CLZ0` (v0) envelope within `max_output_bytes`.
@@ -141,7 +174,10 @@ pub fn decode_record(
     let magic: [u8; 4] = bytes[0..4].try_into().unwrap();
     let version = u16::from_le_bytes(bytes[4..6].try_into().unwrap());
 
-    if magic == MAGIC_V0 && version == 0 {
+    if magic == MAGIC_V0 {
+        if version != 0 {
+            return Err(CodecError::UnsupportedVersion(version));
+        }
         if bytes.len() < HEADER_V0_LEN {
             return Err(CodecError::Truncated);
         }
@@ -271,6 +307,25 @@ mod tests {
         assert_eq!(dec_tiny.codec, EnvelopeCodec::Raw);
         assert_eq!(dec_tiny.payload, tiny);
 
+        // Incompressible payload >= min_compress_bytes falls back to Raw
+        let mut rng_state = 0x9E37_79B9_7F4A_7C15u64;
+        let incompressible: Vec<u8> = (0..256)
+            .map(|_| {
+                rng_state = rng_state.wrapping_mul(6364136223846793005).wrapping_add(1);
+                (rng_state >> 24) as u8
+            })
+            .collect();
+        let (enc_incomp, _) = encode_record(2, 3, &incompressible, 64, false);
+        let (dec_incomp, _) = decode_record(&enc_incomp, 1024).unwrap();
+        assert_eq!(dec_incomp.codec, EnvelopeCodec::Raw);
+        assert_eq!(dec_incomp.payload, incompressible);
+
+        // force_raw=true forces Raw even on highly compressible data
+        let (enc_forced, _) = encode_record(3, 4, rep.as_bytes(), 64, true);
+        let (dec_forced, _) = decode_record(&enc_forced, 1024 * 1024).unwrap();
+        assert_eq!(dec_forced.codec, EnvelopeCodec::Raw);
+        assert_eq!(dec_forced.payload, rep.as_bytes());
+
         // Legacy v0 decode still works
         let v0 = encode_legacy_v0(9, 10, b"legacy payload");
         let (dec_v0, _) = decode_record(&v0, 1024).unwrap();
@@ -293,7 +348,69 @@ mod tests {
         );
 
         // Truncated check
-        assert!(decode_record(&enc[..enc.len() - 3], 1024 * 1024).is_err());
+        assert_eq!(decode_record(&enc[..4], 1024).unwrap_err(), CodecError::Truncated);
+        assert_eq!(decode_record(&enc[..20], 1024).unwrap_err(), CodecError::Truncated);
+        assert_eq!(
+            decode_record(&enc[..enc.len() - 3], 1024 * 1024).unwrap_err(),
+            CodecError::LengthMismatch
+        );
+
+        // Invalid magic
+        let mut bad_magic = enc.clone();
+        bad_magic[0..4].copy_from_slice(b"BAD!");
+        assert_eq!(
+            decode_record(&bad_magic, 1024 * 1024).unwrap_err(),
+            CodecError::InvalidMagic
+        );
+
+        // Unsupported version on both CLZ4 and CLZ0
+        let mut bad_ver_v1 = enc.clone();
+        bad_ver_v1[4..6].copy_from_slice(&2u16.to_le_bytes());
+        assert_eq!(
+            decode_record(&bad_ver_v1, 1024 * 1024).unwrap_err(),
+            CodecError::UnsupportedVersion(2)
+        );
+        let mut bad_ver_v0 = encode_legacy_v0(1, 1, b"abc");
+        bad_ver_v0[4..6].copy_from_slice(&3u16.to_le_bytes());
+        assert_eq!(
+            decode_record(&bad_ver_v0, 1024).unwrap_err(),
+            CodecError::UnsupportedVersion(3)
+        );
+
+        // Invalid codec tag
+        let mut bad_codec = enc.clone();
+        bad_codec[6] = 9;
+        assert_eq!(
+            decode_record(&bad_codec, 1024 * 1024).unwrap_err(),
+            CodecError::InvalidCodecTag(9)
+        );
+
+        // LengthMismatch on Raw payload where uncompressed_len != compressed_len
+        let (mut raw_enc, _) = encode_record(1, 1, b"abcdef", 64, true);
+        raw_enc[23..27].copy_from_slice(&5u32.to_le_bytes());
+        assert_eq!(
+            decode_record(&raw_enc, 1024).unwrap_err(),
+            CodecError::LengthMismatch
+        );
+
+        // DecompressFailed on corrupted LZ4 stream bytes (truncate/corrupt token inside compressed block)
+        let mut bad_lz4 = enc.clone();
+        let last_idx = bad_lz4.len() - 1;
+        bad_lz4[HEADER_V1_LEN] = 0xF0;
+        bad_lz4[last_idx] ^= 0xFF;
+        assert!(matches!(
+            decode_record(&bad_lz4, 1024 * 1024).unwrap_err(),
+            CodecError::DecompressFailed(_) | CodecError::ChecksumMismatch
+        ));
+        // Specifically craft an invalid LZ4 block with compressed_len=1 and literal length=15 exceeding input
+        let mut invalid_lz4 = enc.clone();
+        invalid_lz4.truncate(HEADER_V1_LEN + 1);
+        invalid_lz4[27..31].copy_from_slice(&1u32.to_le_bytes());
+        invalid_lz4[HEADER_V1_LEN] = 0xF0;
+        assert!(matches!(
+            decode_record(&invalid_lz4, 1024 * 1024).unwrap_err(),
+            CodecError::DecompressFailed(_)
+        ));
 
         // Checksum tamper check (flip a bit in stored SHA-256)
         enc[35] ^= 0x01;

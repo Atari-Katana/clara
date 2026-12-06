@@ -74,7 +74,7 @@ mod tests {
             }
             let res = verify_drafts(
                 &[dtok],
-                &[q_draft.clone()],
+                std::slice::from_ref(&q_draft),
                 &target_logits,
                 1.0,
                 &mut next_u,

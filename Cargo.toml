@@ -5,6 +5,7 @@ members = [
     "crates/dreadnought-rotorquant",
     "crates/dreadnought-spec",
     "crates/clara-soul",
+    "crates/clara-gui",
 ]
 resolver = "2"
 
@@ -12,3 +13,8 @@ resolver = "2"
 edition = "2021"
 license = "MIT OR Apache-2.0"
 version = "0.1.0"
+
+[profile.profiling]
+inherits = "release"
+debug = "line-tables-only"
+strip = false

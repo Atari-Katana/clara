@@ -2,6 +2,13 @@
 enabled = true
 personality_file = "personality.toml"
 
+[soul.inference]
+model_repo = "Qwen/Qwen3-4B-Instruct-2507"
+draft_model_repo = "taobao-mnn/Qwen3-4B-Instruct-2507-Eagle3"
+rotorquant_mode = "rq3_iso"
+max_vram_gib = 16
+max_draft_vram_mib = 1024
+
 [soul.memory]
 recent_turn_limit = 24
 active_window_hours = 72

@@ -94,14 +94,15 @@ impl Engine {
         assert!(!prompt.is_empty(), "prompt must contain at least one token");
         let mut sampler = Sampler::new(config.sampling.seed);
 
+        let base_len = kv.seq_len();
         let mut last_logits = Vec::new();
-        for (pos, &tok) in prompt.iter().enumerate() {
-            last_logits = self.model.forward_token(tok, pos, kv);
+        for (i, &tok) in prompt.iter().enumerate() {
+            last_logits = self.model.forward_token(tok, base_len + i, kv);
         }
 
         let mut generated_tokens = Vec::with_capacity(config.max_new_tokens);
         let mut step_logits = Vec::with_capacity(config.max_new_tokens);
-        let mut pos = prompt.len();
+        let mut pos = base_len + prompt.len();
 
         for step in 0..config.max_new_tokens {
             let next_token = sampler.sample(&last_logits, &config.sampling);
@@ -317,5 +318,34 @@ mod tests {
             assert_eq!(step, i);
             assert_eq!(tok, baseline.generated_tokens[i]);
         }
+    }
+
+    #[test]
+    fn generate_with_kv_resumes_from_prepopulated_cache_bit_identically() {
+        let cfg = TransformerConfig::tiny_test();
+        let model = TransformerModel::new_deterministic(cfg.clone(), 42);
+        let engine = Engine::new(model);
+        let full_prompt = [1u32, 5, 12, 3, 27, 8];
+        let gen_cfg = GenerationConfig {
+            max_new_tokens: 6,
+            sampling: SamplingParams::greedy(),
+            eos_token_id: None,
+        };
+
+        let baseline = engine.generate(&full_prompt, &gen_cfg);
+
+        let mut kv = DenseKvCache::new(cfg.num_layers, cfg.num_kv_heads, cfg.head_dim);
+        for (pos, &tok) in full_prompt[..3].iter().enumerate() {
+            let _ = engine.model().forward_token(tok, pos, &mut kv);
+        }
+        assert_eq!(kv.seq_len(), 3);
+
+        let resumed = engine.generate_with_kv(&full_prompt[3..], &gen_cfg, &mut kv);
+        assert_eq!(resumed.generated_tokens, baseline.generated_tokens);
+        assert_eq!(
+            fnv1a_logits_hash(&resumed.step_logits),
+            fnv1a_logits_hash(&baseline.step_logits)
+        );
+        assert_eq!(kv.seq_len(), full_prompt.len() + gen_cfg.max_new_tokens - 1);
     }
 }

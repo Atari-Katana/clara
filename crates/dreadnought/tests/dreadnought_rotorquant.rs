@@ -74,10 +74,24 @@ fn dreadnought_rotorquant_planar_vs_fp32_ppl_and_compression() {
     let ppl_rq4_p = compute_perplexity(&logits_4p, &fp32.generated_tokens);
     let cos4_p = mean_logit_cosine(&fp32.step_logits, &logits_4p);
 
-    // Also verify end-to-end Engine::generate_with_rotorquant runs cleanly
-    let (ar_3p, ar_ratio_3p) = engine.generate_with_rotorquant(&prompt, &gen_cfg, Mode::Rq3Planar, 777);
-    assert_eq!(ar_3p.generated_tokens.len(), 12);
-    assert!(ar_ratio_3p > 2.5);
+    // Also verify end-to-end Engine::generate_with_rotorquant runs cleanly across all 4 modes
+    for mode in [
+        Mode::Rq3Planar,
+        Mode::Rq4Planar,
+        Mode::Rq3Iso,
+        Mode::Rq4Iso,
+    ] {
+        let (ar, ar_ratio) = engine.generate_with_rotorquant(&prompt, &gen_cfg, mode, 777);
+        assert_eq!(ar.generated_tokens.len(), 12);
+        let min_ratio = match mode {
+            Mode::Rq3Planar | Mode::Rq3Iso => 2.5,
+            Mode::Rq4Planar | Mode::Rq4Iso => 2.0,
+        };
+        assert!(
+            ar_ratio > min_ratio,
+            "expected >{min_ratio}x compression for {mode:?}, got {ar_ratio}"
+        );
+    }
 
     eprintln!(
         "Dreadnought RotorQuant Planar | fp32_ppl={ppl_fp32:.4} | rq3_planar: ppl={ppl_rq3_p:.4} delta={:+.4} cos={cos3_p:.5} ratio={ratio3_p:.2}x | rq4_planar: ppl={ppl_rq4_p:.4} delta={:+.4} cos={cos4_p:.5} ratio={ratio4_p:.2}x",
@@ -126,34 +140,61 @@ fn dreadnought_rotorquant_truncate_is_exact() {
     let cfg = TransformerConfig::tiny_test();
     let model = TransformerModel::new_deterministic(cfg.clone(), 42);
 
-    let mut kv_a = RotorQuantKvCache::new(
-        cfg.num_layers,
-        cfg.num_kv_heads,
-        cfg.head_dim,
+    for mode in [
         Mode::Rq3Planar,
-        777,
-    );
-    for (pos, &tok) in [1u32, 5, 12].iter().enumerate() {
-        let _ = model.forward_token(tok, pos, &mut kv_a);
-    }
+        Mode::Rq4Planar,
+        Mode::Rq3Iso,
+        Mode::Rq4Iso,
+    ] {
+        let mut kv_a = RotorQuantKvCache::new(
+            cfg.num_layers,
+            cfg.num_kv_heads,
+            cfg.head_dim,
+            mode,
+            777,
+        );
+        assert_eq!(kv_a.mode(), mode);
+        for (pos, &tok) in [1u32, 5, 12].iter().enumerate() {
+            let _ = model.forward_token(tok, pos, &mut kv_a);
+        }
 
-    let mut kv_b = RotorQuantKvCache::new(
-        cfg.num_layers,
-        cfg.num_kv_heads,
-        cfg.head_dim,
-        Mode::Rq3Planar,
-        777,
-    );
-    for (pos, &tok) in [1u32, 5, 12, 9, 14, 22].iter().enumerate() {
-        let _ = model.forward_token(tok, pos, &mut kv_b);
-    }
-    kv_b.truncate(3);
-    assert_eq!(kv_b.seq_len(), 3);
+        let mut kv_b = RotorQuantKvCache::new(
+            cfg.num_layers,
+            cfg.num_kv_heads,
+            cfg.head_dim,
+            mode,
+            777,
+        );
+        for (pos, &tok) in [1u32, 5, 12, 9, 14, 22].iter().enumerate() {
+            let _ = model.forward_token(tok, pos, &mut kv_b);
+        }
+        kv_b.truncate(3);
+        assert_eq!(kv_b.seq_len(), 3);
 
-    let logits_a = model.forward_token(7, 3, &mut kv_a);
-    let logits_b = model.forward_token(7, 3, &mut kv_b);
-    assert_eq!(
-        fnv1a_logits_hash(&[logits_a]),
-        fnv1a_logits_hash(&[logits_b])
-    );
+        let logits_a = model.forward_token(7, 3, &mut kv_a);
+        let logits_b = model.forward_token(7, 3, &mut kv_b);
+        assert_eq!(
+            fnv1a_logits_hash(&[logits_a]),
+            fnv1a_logits_hash(&[logits_b]),
+            "truncate mismatch for mode={mode:?}"
+        );
+
+        kv_b.clear();
+        assert_eq!(kv_b.seq_len(), 0);
+        assert_eq!(kv_b.compression_ratio(), 1.0);
+        let mut kv_fresh = RotorQuantKvCache::new(
+            cfg.num_layers,
+            cfg.num_kv_heads,
+            cfg.head_dim,
+            mode,
+            777,
+        );
+        let logits_cleared = model.forward_token(1, 0, &mut kv_b);
+        let logits_fresh = model.forward_token(1, 0, &mut kv_fresh);
+        assert_eq!(
+            fnv1a_logits_hash(&[logits_cleared]),
+            fnv1a_logits_hash(&[logits_fresh]),
+            "clear mismatch for mode={mode:?}"
+        );
+    }
 }
