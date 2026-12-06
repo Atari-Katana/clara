@@ -248,7 +248,18 @@ fn dreadnought_loads_hf_qwen3_sharded_and_eagle3_draft_dirs_end_to_end() {
     assert_eq!(resp.backend, "Dreadnought");
     assert!(resp.exact_token_counts);
     assert!(resp.completion_tokens >= 1 && resp.completion_tokens <= 6);
-    assert!(resp.kv_compression_ratio.unwrap_or(1.0) > 1.0);
+    if backend.execution_device_label().contains("CUDA") {
+        assert!(
+            resp.reasoning_meta
+                .as_deref()
+                .unwrap_or("")
+                .contains("Dreadnought CUDA"),
+            "expected CUDA reasoning_meta, got {:?}",
+            resp.reasoning_meta
+        );
+    } else {
+        assert!(resp.kv_compression_ratio.unwrap_or(1.0) > 1.0);
+    }
     assert!(events
         .iter()
         .any(|e| matches!(e, SoulEventKind::ReasoningMeta(_))));

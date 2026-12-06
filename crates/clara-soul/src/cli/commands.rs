@@ -205,6 +205,15 @@ pub(super) fn cmd_chat(cfg_dir: PathBuf, sub_args: &[String]) -> i32 {
         &out.persona_revision[..12],
         out.events.len()
     );
+    println!(
+        "Throughput: {:.2} tok/s (prompt={}, gen={}, ttft={:.0}ms, total={:.0}ms, prefix_hits={})",
+        out.throughput.decode_tok_s,
+        out.throughput.prompt_tokens,
+        out.throughput.completion_tokens,
+        out.throughput.ttft_ms,
+        out.throughput.total_ms,
+        out.throughput.prefix_cache_hits
+    );
     0
 }
 

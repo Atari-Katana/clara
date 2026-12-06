@@ -6,6 +6,7 @@ use clara_soul::adapter::{
     OpenAiCompatibleSseBackend,
 };
 use clara_soul::config::{expand_home_path, resolve_library_dir, SoulConfig};
+use clara_soul::download::repo_dir_name;
 use dreadnought_rotorquant::Mode as RotorQuantMode;
 
 use super::types::{BackendDescriptor, GuiLaunchConfig};
@@ -63,6 +64,34 @@ fn opt_env_path(name: &str, cfg_default: Option<&str>) -> Option<PathBuf> {
         .and_then(|raw| expand_home_path(&raw).ok())
 }
 
+fn has_valid_hf_llm_dir(dir: &Path) -> bool {
+    dir.join("config.json").is_file()
+        && dir.join("tokenizer.json").is_file()
+        && (dir.join("model.safetensors.index.json").is_file()
+            || dir.join("model.safetensors").is_file())
+}
+
+fn has_valid_hf_draft_dir(dir: &Path) -> bool {
+    dir.join("config.json").is_file() && dir.join("model.safetensors").is_file()
+}
+
+/// Auto-detects locally downloaded Hugging Face models under `~/models/<repo_dir_name>`
+/// so GUI launches use real weights rather than silently falling back to tiny random weights.
+pub fn detect_local_default_hf_dirs(cfg: &SoulConfig) -> (Option<PathBuf>, Option<PathBuf>) {
+    let Ok(models_root) = expand_home_path("~/models") else {
+        return (None, None);
+    };
+    let llm_candidate = models_root.join(repo_dir_name(&cfg.inference.model_repo));
+    let llm_dir = has_valid_hf_llm_dir(&llm_candidate).then_some(llm_candidate);
+    let draft_candidate = models_root.join(repo_dir_name(&cfg.inference.draft_model_repo));
+    let draft_dir = if llm_dir.is_some() && has_valid_hf_draft_dir(&draft_candidate) {
+        Some(draft_candidate)
+    } else {
+        None
+    };
+    (llm_dir, draft_dir)
+}
+
 /// Parses desktop CLI flags and environment overrides cleanly.
 pub fn parse_gui_args(args: &[String]) -> Result<GuiLaunchConfig, String> {
     let mut config_dir = PathBuf::from("config");
@@ -74,6 +103,7 @@ pub fn parse_gui_args(args: &[String]) -> Result<GuiLaunchConfig, String> {
     let mut model_name: Option<String> = None;
     let mut max_output_tokens: Option<usize> = None;
     let mut profile_out: Option<PathBuf> = None;
+    let mut demo_tiny = false;
 
     let mut i = 0usize;
     while i < args.len() {
@@ -143,6 +173,10 @@ pub fn parse_gui_args(args: &[String]) -> Result<GuiLaunchConfig, String> {
                 profile_out = Some(resolve_path_arg(v, "--profile-out")?);
                 i += 2;
             }
+            "--demo-tiny" => {
+                demo_tiny = true;
+                i += 1;
+            }
             other => return Err(format!("Unknown GUI flag: {other}")),
         }
     }
@@ -153,19 +187,34 @@ pub fn parse_gui_args(args: &[String]) -> Result<GuiLaunchConfig, String> {
         None => resolve_library_dir(cfg.library_dir.as_deref())
             .map_err(|e| format!("failed to resolve library_dir: {e}"))?,
     };
-    let resolved_llm = llm_dir.or_else(|| opt_env_path("CLARA_LLM_DIR", cfg.inference.model_dir.as_deref()));
-    let resolved_draft = draft_dir.or_else(|| {
-        opt_env_path(
-            "CLARA_DRAFT_MODEL_DIR",
-            cfg.inference.draft_model_dir.as_deref(),
-        )
-    });
     let resolved_base_url = base_url.or_else(|| non_empty_env("CLARA_BASE_URL"));
+    let mut resolved_llm = if demo_tiny {
+        llm_dir
+    } else {
+        llm_dir.or_else(|| opt_env_path("CLARA_LLM_DIR", cfg.inference.model_dir.as_deref()))
+    };
+    let mut resolved_draft = if demo_tiny {
+        draft_dir
+    } else {
+        draft_dir.or_else(|| {
+            opt_env_path(
+                "CLARA_DRAFT_MODEL_DIR",
+                cfg.inference.draft_model_dir.as_deref(),
+            )
+        })
+    };
+    if !demo_tiny && resolved_base_url.is_none() && resolved_llm.is_none() {
+        let (auto_llm, auto_draft) = detect_local_default_hf_dirs(&cfg);
+        resolved_llm = auto_llm;
+        if resolved_draft.is_none() {
+            resolved_draft = auto_draft;
+        }
+    }
     let resolved_model = model_name
         .or_else(|| non_empty_env("CLARA_MODEL"))
         .unwrap_or_else(|| cfg.inference.model_repo.clone());
     let default_tokens = if resolved_base_url.is_some() || resolved_llm.is_some() {
-        128
+        256
     } else {
         32
     };
@@ -212,14 +261,28 @@ pub fn build_backend(
             777,
         )
         .map_err(|e| format!("Dreadnought HF load failed ({}): {e}", dir.display()))?;
-        let draft_note = launch
-            .draft_dir
-            .as_ref()
-            .map(|d| format!(" + EAGLE-3 ({})", d.display()))
-            .unwrap_or_default();
+        let dev_label = backend.execution_device_label();
+        let is_cuda = dev_label.contains("CUDA");
+        let model_label = dir
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("local-hf");
+        let draft_note = if !is_cuda {
+            launch
+                .draft_dir
+                .as_ref()
+                .map(|d| format!(" + EAGLE-3 ({})", d.display()))
+                .unwrap_or_default()
+        } else {
+            String::new()
+        };
         let desc = BackendDescriptor {
-            kind: "DreadnoughtHF".into(),
-            detail: format!("{}{}", dir.display(), draft_note),
+            kind: if is_cuda {
+                "DreadnoughtCUDA".into()
+            } else {
+                "DreadnoughtHF".into()
+            },
+            detail: format!("{model_label}{draft_note} [{dev_label}]"),
             context_window: backend.context_window(),
         };
         return Ok((Arc::new(backend), desc));
@@ -228,7 +291,10 @@ pub fn build_backend(
     let backend = DreadnoughtInferenceBackend::new(rotor_mode, 42, 777);
     let desc = BackendDescriptor {
         kind: "DreadnoughtLocal".into(),
-        detail: format!("Deterministic tiny Dreadnought ({})", rotor_mode.name()),
+        detail: format!(
+            "Untrained tiny demo weights ({}) — set LLM Dir in Settings or run ./launch.sh download",
+            rotor_mode.name()
+        ),
         context_window: backend.context_window(),
     };
     Ok((Arc::new(backend), desc))

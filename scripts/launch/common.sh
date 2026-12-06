@@ -53,6 +53,8 @@ Commands (defaults to 'diagnostics' if omitted):
 Environment overrides:
   CLARA_PROFILE          Default Cargo profile ('release', 'debug', or 'profiling') when
                          no profile flag is passed
+  CLARA_CUDA             Enable ('1') or disable ('0') native CUDA + cuBLAS GPU execution
+                         (auto-detected when an NVIDIA GPU device is present)
   CLARA_PROFILE_DIR      Opt-in profiling output dir for 'clara-soul' CLI runs
   CLARA_BASE_URL         Default --base-url for 'chat' (e.g. http://127.0.0.1:8080/v1)
   CLARA_MODEL            Default --model for 'chat'
@@ -187,10 +189,31 @@ run_cargo_exec() {
   exec "${CARGO_CMD[@]}"
 }
 
+cuda_feature_args() {
+  case "${CLARA_CUDA:-auto}" in
+    0|false|FALSE|no|NO)
+      return 0
+      ;;
+    1|true|TRUE|yes|YES)
+      printf '%s\n' "--features" "cuda"
+      return 0
+      ;;
+  esac
+  if [[ -e /dev/nvidia0 ]] && (command -v nvidia-smi >/dev/null 2>&1 || [[ -e /usr/local/cuda/lib64/libcublas.so.12 ]]); then
+    printf '%s\n' "--features" "cuda"
+  fi
+}
+
 run_clara_soul() {
   local subcmd="$1"
   shift
-  run_cargo_exec run -p clara-soul -- "$subcmd" "$@"
+  local -a extra_args=()
+  case "$subcmd" in
+    chat|diagnostics)
+      mapfile -t extra_args < <(cuda_feature_args)
+      ;;
+  esac
+  run_cargo_exec run -p clara-soul ${extra_args[@]+"${extra_args[@]}"} -- "$subcmd" "$@"
 }
 
 require_opt_value() {

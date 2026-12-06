@@ -91,6 +91,7 @@ impl SoulCoordinator {
             embedding_mode: self.embedder.mode(),
             last_context_manifest: self.last_context_manifest.lock().unwrap().clone(),
             last_evidence_report: self.last_evidence_report.lock().unwrap().clone(),
+            last_turn_stats: self.last_turn_stats.lock().unwrap().clone(),
             documents: docs,
             total_scheduler_dispatches: self.scheduler.total_dispatched(),
             last_storage_error: self.last_storage_error.lock().unwrap().clone(),

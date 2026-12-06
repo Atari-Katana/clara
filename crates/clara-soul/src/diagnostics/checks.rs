@@ -425,3 +425,32 @@ pub(super) fn run_bpe_tokenizer_diagnostic_check() -> DiagnosticCheck {
         }
     }
 }
+
+pub(super) fn run_cuda_diagnostic_check() -> DiagnosticCheck {
+    #[cfg(feature = "cuda")]
+    {
+        match dreadnought::cuda::cuda_device_info(0) {
+            Ok(info) => DiagnosticCheck {
+                name: "cuda_gpu_acceleration".into(),
+                status: CheckStatus::Pass,
+                detail: format!(
+                    "device='{}' sm={}.{} precision=BF16",
+                    info.name, info.compute_capability.0, info.compute_capability.1
+                ),
+            },
+            Err(err) => DiagnosticCheck {
+                name: "cuda_gpu_acceleration".into(),
+                status: CheckStatus::Warn,
+                detail: format!("CUDA device unavailable ({err}); CPU fallback active"),
+            },
+        }
+    }
+    #[cfg(not(feature = "cuda"))]
+    {
+        DiagnosticCheck {
+            name: "cuda_gpu_acceleration".into(),
+            status: CheckStatus::Warn,
+            detail: "built without --features cuda (CPU mode)".into(),
+        }
+    }
+}

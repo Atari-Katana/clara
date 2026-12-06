@@ -42,6 +42,40 @@ pub struct SoulTurnRequest {
 }
 
 /// Snapshot exposed to GPUI/desktop settings, memory inspector, library panel, and verification UI.
+/// Per-turn latency and token throughput metrics captured from the active inference backend.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct TurnThroughputStats {
+    pub prompt_tokens: usize,
+    pub completion_tokens: usize,
+    pub exact_token_counts: bool,
+    pub ttft_ms: f64,
+    pub total_ms: f64,
+    pub decode_tok_s: f64,
+    pub prefix_cache_hits: usize,
+}
+
+impl TurnThroughputStats {
+    pub fn from_response(resp: &crate::adapter::InferenceResponse) -> Self {
+        let decode_ms = (resp.total_ms - resp.ttft_ms).max(0.0);
+        let decode_tok_s = if resp.completion_tokens > 1 && decode_ms > 0.0 {
+            (resp.completion_tokens - 1) as f64 / (decode_ms / 1000.0)
+        } else if resp.completion_tokens > 0 && resp.total_ms > 0.0 {
+            resp.completion_tokens as f64 / (resp.total_ms / 1000.0)
+        } else {
+            0.0
+        };
+        Self {
+            prompt_tokens: resp.prompt_tokens,
+            completion_tokens: resp.completion_tokens,
+            exact_token_counts: resp.exact_token_counts,
+            ttft_ms: resp.ttft_ms,
+            total_ms: resp.total_ms,
+            decode_tok_s,
+            prefix_cache_hits: resp.prefix_cache_hits,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DesktopUiState {
     pub active_persona: PersonaSnapshot,
@@ -49,6 +83,7 @@ pub struct DesktopUiState {
     pub embedding_mode: EmbeddingMode,
     pub last_context_manifest: Option<ContextManifest>,
     pub last_evidence_report: Option<EvidenceReport>,
+    pub last_turn_stats: Option<TurnThroughputStats>,
     pub documents: Vec<DocumentStatusRow>,
     pub total_scheduler_dispatches: u64,
     pub last_storage_error: Option<String>,
@@ -66,6 +101,7 @@ pub struct SoulTurnOutcome {
     pub persona_revision: String,
     pub context_manifest: ContextManifest,
     pub evidence_report: EvidenceReport,
+    pub throughput: TurnThroughputStats,
     pub events: Vec<SoulEvent>,
     pub draft_rejected: bool,
     pub cancelled: bool,
@@ -115,6 +151,7 @@ pub struct SoulCoordinator {
     pub(super) scheduler: Arc<SharedInferenceScheduler>,
     pub(super) last_context_manifest: Mutex<Option<ContextManifest>>,
     pub(super) last_evidence_report: Mutex<Option<EvidenceReport>>,
+    pub(super) last_turn_stats: Mutex<Option<TurnThroughputStats>>,
     pub(super) last_storage_error: Mutex<Option<String>>,
     pub(super) next_seq: Mutex<u64>,
 }
@@ -141,6 +178,7 @@ impl SoulCoordinator {
             scheduler,
             last_context_manifest: Mutex::new(None),
             last_evidence_report: Mutex::new(None),
+            last_turn_stats: Mutex::new(None),
             last_storage_error: Mutex::new(None),
             next_seq: Mutex::new(1),
         }

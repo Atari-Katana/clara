@@ -3,6 +3,8 @@
 //! (`BpeTokenizer` + `RadixCache` + `RotorQuant` + `EAGLE-3`).
 
 mod dreadnought;
+#[cfg(feature = "cuda")]
+mod dreadnought_cuda;
 mod dreadnought_stream;
 mod openai;
 mod openai_stream;

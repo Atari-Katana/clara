@@ -13,7 +13,7 @@ use crate::storage::SoulStore;
 use crate::verification::{CoVeVerifier, VerificationError, VerificationMode, VerificationOutcome};
 
 use super::turn_prepare::PreparedTurnContext;
-use super::{SoulCoordinator, SoulError, SoulTurnOutcome, SoulTurnRequest};
+use super::{SoulCoordinator, SoulError, SoulTurnOutcome, SoulTurnRequest, TurnThroughputStats};
 
 impl SoulCoordinator {
     #[allow(clippy::too_many_arguments)]
@@ -95,6 +95,8 @@ impl SoulCoordinator {
         };
 
         // 6. Separate reasoning channel metadata from candidate answer text.
+        let throughput = TurnThroughputStats::from_response(&inf_resp);
+        *self.last_turn_stats.lock().unwrap() = Some(throughput.clone());
         if !saw_reasoning_meta {
             if let Some(ref meta) = inf_resp.reasoning_meta {
                 self.emit_event(
@@ -297,6 +299,7 @@ impl SoulCoordinator {
             persona_revision: persona_snap.revision_hash,
             context_manifest: context.manifest,
             evidence_report: outcome.report,
+            throughput,
             events,
             draft_rejected: outcome.draft_rejected,
             cancelled: false,

@@ -34,15 +34,24 @@ impl Eagle3DraftModel for ActiveDraft {
     }
 }
 
+pub(super) enum ActiveEngine {
+    Cpu {
+        serving: Box<Mutex<DreadnoughtServingEngine<RotorQuantPageCodec>>>,
+        draft: Box<Mutex<ActiveDraft>>,
+        spec_cfg: Eagle3Config,
+    },
+    #[cfg(feature = "cuda")]
+    Cuda(Box<Mutex<super::dreadnought_cuda::CudaBackendState>>),
+}
+
 /// Concrete Dreadnought serving backend (`dreadnought::tokenizer::BpeTokenizer` +
-/// `dreadnought-core` RadixCache + `dreadnought-rotorquant` KV compression + `dreadnought-spec` EAGLE-3).
+/// `dreadnought-core` RadixCache + `dreadnought-rotorquant` KV compression + `dreadnought-spec` EAGLE-3,
+/// or native CUDA + cuBLAS BF16 execution when built with `--features cuda`).
 pub struct DreadnoughtInferenceBackend {
     pub(super) config: TransformerConfig,
     pub(super) tokenizer: BpeTokenizer,
     pub(super) rotor_mode: RotorQuantMode,
-    pub(super) serving: Mutex<DreadnoughtServingEngine<RotorQuantPageCodec>>,
-    pub(super) draft: Mutex<ActiveDraft>,
-    pub(super) spec_cfg: Eagle3Config,
+    pub(super) engine: ActiveEngine,
     pub(super) eos_token_id: Option<u32>,
     pub(super) use_chatml: bool,
 }
@@ -73,9 +82,11 @@ impl DreadnoughtInferenceBackend {
             config: cfg,
             tokenizer,
             rotor_mode,
-            serving: Mutex::new(serving),
-            draft: Mutex::new(ActiveDraft::Head(draft)),
-            spec_cfg,
+            engine: ActiveEngine::Cpu {
+                serving: Box::new(Mutex::new(serving)),
+                draft: Box::new(Mutex::new(ActiveDraft::Head(draft))),
+                spec_cfg,
+            },
             eos_token_id: None,
             use_chatml: false,
         }
@@ -83,6 +94,18 @@ impl DreadnoughtInferenceBackend {
 
     pub fn tokenizer(&self) -> &BpeTokenizer {
         &self.tokenizer
+    }
+
+    /// Returns a human-readable execution target label (GPU name + CUDA BF16 vs CPU FP32).
+    pub fn execution_device_label(&self) -> String {
+        match &self.engine {
+            ActiveEngine::Cpu { .. } => "CPU (FP32)".to_string(),
+            #[cfg(feature = "cuda")]
+            ActiveEngine::Cuda(state) => state
+                .lock()
+                .map(|g| g.device_label())
+                .unwrap_or_else(|_| "CUDA BF16".to_string()),
+        }
     }
 
     /// Constructs a [`DreadnoughtInferenceBackend`] from real F32/F16/BF16 Safetensors checkpoint bytes.
@@ -139,9 +162,11 @@ impl DreadnoughtInferenceBackend {
             config,
             tokenizer,
             rotor_mode,
-            serving: Mutex::new(serving),
-            draft: Mutex::new(ActiveDraft::Head(draft)),
-            spec_cfg,
+            engine: ActiveEngine::Cpu {
+                serving: Box::new(Mutex::new(serving)),
+                draft: Box::new(Mutex::new(ActiveDraft::Head(draft))),
+                spec_cfg,
+            },
             eos_token_id,
             use_chatml,
         })
@@ -155,12 +180,38 @@ impl DreadnoughtInferenceBackend {
         rotor_mode: RotorQuantMode,
         rotor_seed: u64,
     ) -> Result<Self, AdapterError> {
+        let tokenizer = BpeTokenizer::from_hf_tokenizer_file(&model_dir.join("tokenizer.json"))
+            .map_err(|e| AdapterError::BackendFailure(format!("HF tokenizer load: {e}")))?;
+
+        #[cfg(feature = "cuda")]
+        {
+            match super::dreadnought_cuda::CudaBackendState::from_hf_dir(model_dir, &tokenizer, 0) {
+                Ok((cuda_state, meta)) => {
+                    let use_chatml = tokenizer.supports_chatml();
+                    let eos_token_id = meta
+                        .eos_token_id
+                        .or_else(|| tokenizer.token_id("<|im_end|>"));
+                    return Ok(Self {
+                        config: meta.config,
+                        tokenizer,
+                        rotor_mode,
+                        engine: ActiveEngine::Cuda(Box::new(Mutex::new(cuda_state))),
+                        eos_token_id,
+                        use_chatml,
+                    });
+                }
+                Err(err) => {
+                    eprintln!(
+                        "Warning: CUDA GPU init/load unavailable ({err}); falling back to CPU execution"
+                    );
+                }
+            }
+        }
+
         let t_load = Instant::now();
         eprintln!("Loading Dreadnought HF model from {}...", model_dir.display());
         let (model, meta) = TransformerModel::from_hf_dir(model_dir)
             .map_err(|e| AdapterError::BackendFailure(format!("HF model dir load: {e}")))?;
-        let tokenizer = BpeTokenizer::from_hf_tokenizer_file(&model_dir.join("tokenizer.json"))
-            .map_err(|e| AdapterError::BackendFailure(format!("HF tokenizer load: {e}")))?;
 
         let cfg = meta.config;
         let num_layers = cfg.num_layers;
@@ -245,9 +296,11 @@ impl DreadnoughtInferenceBackend {
             config: cfg,
             tokenizer,
             rotor_mode,
-            serving: Mutex::new(serving),
-            draft: Mutex::new(draft),
-            spec_cfg,
+            engine: ActiveEngine::Cpu {
+                serving: Box::new(Mutex::new(serving)),
+                draft: Box::new(Mutex::new(draft)),
+                spec_cfg,
+            },
             eos_token_id,
             use_chatml,
         })

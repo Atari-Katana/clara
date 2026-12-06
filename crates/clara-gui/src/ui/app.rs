@@ -1,8 +1,10 @@
+use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::Instant;
 
 use clara_soul::adapter::CancellationToken;
 use clara_soul::beacons::RecallBeacon;
-use clara_soul::coordinator::DesktopUiState;
+use clara_soul::coordinator::{DesktopUiState, TurnThroughputStats};
 use clara_soul::diagnostics::DiagnosticsReport;
 use clara_soul::library::{format_capability_matrix, FormatCapability};
 use clara_soul::memory::{MemoryScope, StoredTurn};
@@ -50,6 +52,11 @@ pub struct ClaraApp {
     pub streaming_text: String,
     pub streaming_reasoning: String,
     pub streaming_draft_replaced: Option<String>,
+    pub turn_started_at: Option<Instant>,
+    pub first_token_at: Option<Instant>,
+    pub stream_delta_count: usize,
+    pub last_turn_stats: Option<TurnThroughputStats>,
+    pub turn_stats_by_seq: HashMap<i64, TurnThroughputStats>,
     pub diagnostics: Option<DiagnosticsReport>,
     pub formats: Vec<FormatCapability>,
     pub host_tools: Vec<HostToolStatus>,
@@ -142,6 +149,12 @@ impl ClaraApp {
         })
         .detach();
 
+        let initial_status = if backend_desc.kind == "DreadnoughtLocal" {
+            "Untrained demo weights active — set LLM Dir in Settings or run ./launch.sh download".into()
+        } else {
+            format!("Ready ({})", backend_desc.kind)
+        };
+
         Self {
             diagnostics: Some(runtime.run_diagnostics()),
             formats: format_capability_matrix(),
@@ -152,6 +165,8 @@ impl ClaraApp {
             runtime,
             active_tab: ActiveTab::Chat,
             focus_handle: cx.focus_handle(),
+            last_turn_stats: ui_state.last_turn_stats.clone(),
+            turn_stats_by_seq: HashMap::new(),
             ui_state,
             backend_desc,
             sessions,
@@ -163,8 +178,11 @@ impl ClaraApp {
             streaming_text: String::new(),
             streaming_reasoning: String::new(),
             streaming_draft_replaced: None,
+            turn_started_at: None,
+            first_token_at: None,
+            stream_delta_count: 0,
             search_report: None,
-            status_banner: "Ready".into(),
+            status_banner: initial_status,
             chat_scroll: ScrollHandle::new(),
             sidebar_scroll: ScrollHandle::new(),
             panel_scroll: ScrollHandle::new(),
@@ -194,6 +212,20 @@ impl ClaraApp {
         self.daemon_status = self.runtime.daemon_status();
         self.memory_items = self.runtime.list_memory_items(60).unwrap_or_default();
         self.beacons = self.runtime.list_beacons().unwrap_or_default();
+    }
+
+    /// Returns `(decode_tok_s, delta_count, ttft_ms)` while tokens are actively streaming.
+    pub fn live_stream_metrics(&self) -> Option<(f64, usize, f64)> {
+        let first = self.first_token_at?;
+        let started = self.turn_started_at?;
+        let ttft_ms = first.saturating_duration_since(started).as_secs_f64() * 1000.0;
+        let decode_secs = first.elapsed().as_secs_f64();
+        let tok_s = if self.stream_delta_count > 1 && decode_secs > 0.005 {
+            (self.stream_delta_count - 1) as f64 / decode_secs
+        } else {
+            0.0
+        };
+        Some((tok_s, self.stream_delta_count, ttft_ms))
     }
 
     fn nav_item(

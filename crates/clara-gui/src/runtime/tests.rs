@@ -63,6 +63,10 @@ fn parses_gui_cli_flags_and_rejects_missing_values() {
 
     assert!(parse_gui_args(&["--unknown".into()]).is_err());
     assert!(parse_gui_args(&["--max-tokens".into(), "0".into()]).is_err());
+
+    let tiny = parse_gui_args(&["--demo-tiny".into()]).unwrap();
+    assert!(tiny.llm_dir.is_none());
+    assert_eq!(tiny.max_output_tokens, 32);
 }
 
 #[test]
@@ -117,6 +121,9 @@ fn runtime_streams_real_turn_persists_sessions_ingests_library_and_forgets_items
     assert!(saw_started);
     let outcome = outcome_opt.unwrap();
     assert!(!outcome.accepted_text.is_empty());
+    assert!(outcome.throughput.completion_tokens > 0);
+    assert!(outcome.throughput.decode_tok_s >= 0.0);
+    assert!(runtime.ui_state().last_turn_stats.is_some());
 
     drop(runtime);
 

@@ -9,6 +9,8 @@ use dreadnought::tokenizer::BpeTokenizer;
 
 fn active_features() -> Vec<&'static str> {
     [
+        #[cfg(feature = "cuda")]
+        "cuda",
         #[cfg(feature = "dreadnought-sglang-core")]
         "dreadnought-sglang-core",
         #[cfg(feature = "dreadnought-rotorquant")]
@@ -20,12 +22,146 @@ fn active_features() -> Vec<&'static str> {
     .collect()
 }
 
+fn format_and_encode_prompt(
+    tokenizer: &BpeTokenizer,
+    prompt_text: &str,
+    max_seq_len: usize,
+) -> Vec<u32> {
+    let formatted = if tokenizer.supports_chatml() {
+        tokenizer.format_chatml(&[("user", prompt_text)])
+    } else {
+        prompt_text.to_string()
+    };
+    let mut prompt_ids = tokenizer.encode(&formatted);
+    if prompt_ids.is_empty() {
+        prompt_ids.push(0);
+    }
+    if max_seq_len > 1 && prompt_ids.len() >= max_seq_len {
+        let keep = max_seq_len - 1;
+        let start = prompt_ids.len() - keep;
+        prompt_ids = prompt_ids[start..].to_vec();
+    } else if max_seq_len == 1 && prompt_ids.len() > 1 {
+        prompt_ids.truncate(1);
+    }
+    prompt_ids
+}
+
+#[cfg(feature = "cuda")]
+fn run_hf_dir_cuda(
+    model_dir: &std::path::Path,
+    prompt_text: &str,
+    max_tokens: usize,
+) {
+    use std::io::Write;
+    let t_load = std::time::Instant::now();
+    eprintln!(
+        "{ENGINE_NAME} loading HF model onto CUDA GPU (BF16) from {}...",
+        model_dir.display()
+    );
+    let (model, meta) = dreadnought::cuda::CudaTransformerModel::from_hf_dir(model_dir, 0)
+        .unwrap_or_else(|e| {
+            eprintln!("{ENGINE_NAME} failed to load CUDA HF model: {e}");
+            std::process::exit(1);
+        });
+    let tokenizer =
+        BpeTokenizer::from_hf_tokenizer_file(&model_dir.join("tokenizer.json")).unwrap_or_else(
+            |e| {
+                eprintln!(
+                    "{ENGINE_NAME} failed to load tokenizer.json in {}: {e}",
+                    model_dir.display()
+                );
+                std::process::exit(1);
+            },
+        );
+    let cfg = meta.config.clone();
+    let max_ctx = cfg.max_seq_len.min(4096);
+    let prompt_ids = format_and_encode_prompt(&tokenizer, prompt_text, max_ctx);
+    let effective_max_tokens = max_tokens.min(max_ctx.saturating_sub(prompt_ids.len())).max(1);
+    let mut stop_token_ids = Vec::new();
+    if let Some(eos) = meta.eos_token_id {
+        stop_token_ids.push(eos);
+    }
+    for tok in ["<|im_end|>", "<|endoftext|>"] {
+        if let Some(id) = tokenizer.token_id(tok) {
+            if !stop_token_ids.contains(&id) {
+                stop_token_ids.push(id);
+            }
+        }
+    }
+    eprintln!(
+        "{ENGINE_NAME} loaded CUDA BF16 model on '{}' in {:.2}s",
+        model.device_info().name,
+        t_load.elapsed().as_secs_f64()
+    );
+    let mut kv = model.new_kv_cache(max_ctx).unwrap_or_else(|e| {
+        eprintln!("{ENGINE_NAME} failed to allocate VRAM KV cache: {e}");
+        std::process::exit(1);
+    });
+    let mut pending_utf8 = Vec::new();
+    let out = model
+        .generate_streaming(
+            &prompt_ids,
+            &dreadnought::cuda::CudaGenerationConfig {
+                max_new_tokens: effective_max_tokens,
+                sampling: SamplingParams::greedy(),
+                stop_token_ids: stop_token_ids.clone(),
+            },
+            &mut kv,
+            &mut |tok_id, _| {
+                if stop_token_ids.contains(&tok_id) {
+                    return true;
+                }
+                if let Some(bytes) = tokenizer.token_bytes(tok_id) {
+                    pending_utf8.extend_from_slice(bytes);
+                    if let Ok(s) = std::str::from_utf8(&pending_utf8) {
+                        print!("{s}");
+                        let _ = std::io::stdout().flush();
+                        pending_utf8.clear();
+                    }
+                }
+                true
+            },
+        )
+        .unwrap_or_else(|e| {
+            eprintln!("{ENGINE_NAME} CUDA generation failed: {e}");
+            std::process::exit(1);
+        });
+    if !pending_utf8.is_empty() {
+        print!("{}", String::from_utf8_lossy(&pending_utf8));
+    }
+    println!();
+    let decode_secs = ((out.total_ms - out.ttft_ms) / 1000.0).max(1e-6);
+    let tok_s = out.generated_tokens.len().saturating_sub(1) as f64 / decode_secs;
+    println!(
+        "{ENGINE_NAME} CUDA BF16 ({}) | prompt_toks={} gen_toks={} ttft_ms={:.1} total_ms={:.1} decode_tok_s={:.2} logits_hash=0x{:016x}",
+        model.device_info().name,
+        out.prompt_tokens,
+        out.generated_tokens.len(),
+        out.ttft_ms,
+        out.total_ms,
+        tok_s,
+        fnv1a_logits_hash(&[out.final_logits]),
+    );
+}
+
 fn run_hf_dir_mode(
     model_dir: PathBuf,
     draft_dir: Option<PathBuf>,
     prompt_text: String,
     max_tokens: usize,
 ) {
+    #[cfg(feature = "cuda")]
+    {
+        if draft_dir.is_some() {
+            eprintln!(
+                "{ENGINE_NAME} info: running native CUDA BF16 target inference (--draft-dir ignored on GPU decode path)"
+            );
+        }
+        run_hf_dir_cuda(&model_dir, &prompt_text, max_tokens);
+    }
+
+    #[cfg(not(feature = "cuda"))]
+    {
     let t_load = std::time::Instant::now();
     eprintln!(
         "{ENGINE_NAME} loading HF model from {}...",
@@ -61,22 +197,7 @@ fn run_hf_dir_mode(
         tokenizer.vocab_size()
     );
 
-    let formatted = if tokenizer.supports_chatml() {
-        tokenizer.format_chatml(&[("user", &prompt_text)])
-    } else {
-        prompt_text
-    };
-    let mut prompt_ids = tokenizer.encode(&formatted);
-    if prompt_ids.is_empty() {
-        prompt_ids.push(0);
-    }
-    if cfg.max_seq_len > 1 && prompt_ids.len() >= cfg.max_seq_len {
-        let keep = cfg.max_seq_len - 1;
-        let start = prompt_ids.len() - keep;
-        prompt_ids = prompt_ids[start..].to_vec();
-    } else if cfg.max_seq_len == 1 && prompt_ids.len() > 1 {
-        prompt_ids.truncate(1);
-    }
+    let prompt_ids = format_and_encode_prompt(&tokenizer, &prompt_text, cfg.max_seq_len);
     let effective_max_tokens = max_tokens
         .min(cfg.max_seq_len.saturating_sub(prompt_ids.len()))
         .max(1);
@@ -182,6 +303,7 @@ fn run_hf_dir_mode(
         fnv1a_logits_hash(&out.step_logits)
     );
     println!("{text}");
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]

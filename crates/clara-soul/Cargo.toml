@@ -8,6 +8,7 @@ description = "Clara's soul: shared Rust memory, retrieval, document ingestion, 
 [features]
 default = []
 test-utils = []
+cuda = ["dreadnought/cuda"]
 
 [dependencies]
 dreadnought = { path = "../dreadnought", features = ["dreadnought-sglang-core", "dreadnought-rotorquant", "dreadnought-spec"] }

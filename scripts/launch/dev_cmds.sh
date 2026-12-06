@@ -140,7 +140,9 @@ cmd_gui() {
   done
 
   EFFECTIVE_PROFILE="${PROFILE:-release}"
-  run_cargo_exec run -p clara-gui -- "${forward[@]}"
+  local -a cuda_args=()
+  mapfile -t cuda_args < <(cuda_feature_args)
+  run_cargo_exec run -p clara-gui ${cuda_args[@]+"${cuda_args[@]}"} -- ${forward[@]+"${forward[@]}"}
 }
 
 cmd_build() {
@@ -157,12 +159,15 @@ cmd_build() {
     esac
   done
 
+  local -a cuda_args=()
+  mapfile -t cuda_args < <(cuda_feature_args)
+
   run_cargo build -p dreadnought --all-features
   if [[ "$build_all" -eq 1 ]]; then
     run_cargo build -p dreadnought --no-default-features
   fi
-  run_cargo build -p clara-soul
-  run_cargo build -p clara-gui
+  run_cargo build -p clara-soul ${cuda_args[@]+"${cuda_args[@]}"}
+  run_cargo build -p clara-gui ${cuda_args[@]+"${cuda_args[@]}"}
 }
 
 cmd_test() {

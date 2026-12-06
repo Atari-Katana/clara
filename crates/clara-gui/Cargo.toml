@@ -5,6 +5,10 @@ edition = "2024"
 license.workspace = true
 description = "Native GPUI desktop interface for Clara's Soul and Dreadnought"
 
+[features]
+default = []
+cuda = ["clara-soul/cuda"]
+
 [dependencies]
 clara-soul = { path = "../clara-soul" }
 dreadnought-rotorquant = { path = "../dreadnought-rotorquant" }

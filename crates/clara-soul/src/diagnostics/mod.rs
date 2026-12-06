@@ -305,6 +305,9 @@ pub fn run_diagnostics_with_llm(
         draft_dir,
     ));
 
+    // 12. Native CUDA + cuBLAS BF16 GPU acceleration status
+    checks.push(checks::run_cuda_diagnostic_check());
+
     DiagnosticsReport {
         engine: "Dreadnought + ClaraSoul".into(),
         checks,

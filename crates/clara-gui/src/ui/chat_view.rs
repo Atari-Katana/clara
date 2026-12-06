@@ -41,6 +41,30 @@ pub fn render_chat_view(app: &ClaraApp, cx: &mut Context<ClaraApp>) -> AnyElemen
         .any(|s| matches!(s, MemoryScope::Project(_)));
     let streaming = app.in_flight_cancel.is_some();
 
+    let speed_badge = if streaming {
+        if let Some((tok_s, _, _)) = app.live_stream_metrics() {
+            (
+                if tok_s > 0.0 {
+                    format!("{tok_s:.1} tok/s (live)")
+                } else {
+                    "Streaming...".into()
+                },
+                SUCCESS,
+            )
+        } else if let Some(started) = app.turn_started_at {
+            (
+                format!("Prefilling {:.1}s", started.elapsed().as_secs_f64()),
+                ACCENT,
+            )
+        } else {
+            ("Streaming...".into(), ACCENT)
+        }
+    } else if let Some(ref stats) = app.last_turn_stats {
+        (format!("{:.1} tok/s", stats.decode_tok_s), SUCCESS)
+    } else {
+        ("— tok/s".into(), BG_ELEVATED)
+    };
+
     let header = div()
         .flex()
         .flex_row()
@@ -67,7 +91,8 @@ pub fn render_chat_view(app: &ClaraApp, cx: &mut Context<ClaraApp>) -> AnyElemen
                         app.backend_desc.kind, app.backend_desc.context_window
                     ),
                     BG_ELEVATED,
-                )),
+                ))
+                .child(badge(speed_badge.0, speed_badge.1)),
         )
         .child(
             div()
@@ -163,7 +188,22 @@ pub fn render_chat_view(app: &ClaraApp, cx: &mut Context<ClaraApp>) -> AnyElemen
                             div()
                                 .text_xs()
                                 .text_color(c(TEXT_MUTED))
-                                .child(format!("seq {}", turn.seq)),
+                                .child(
+                                    if !is_user
+                                        && app.turn_stats_by_seq.contains_key(&turn.seq)
+                                    {
+                                        let s = &app.turn_stats_by_seq[&turn.seq];
+                                        format!(
+                                            "{:.1} tok/s · {} tok · TTFT {:.0}ms · seq {}",
+                                            s.decode_tok_s,
+                                            s.completion_tokens,
+                                            s.ttft_ms,
+                                            turn.seq
+                                        )
+                                    } else {
+                                        format!("seq {}", turn.seq)
+                                    },
+                                ),
                         ),
                 )
                 .child(
@@ -176,6 +216,17 @@ pub fn render_chat_view(app: &ClaraApp, cx: &mut Context<ClaraApp>) -> AnyElemen
     }
 
     if streaming {
+        let live_right = if let Some((tok_s, deltas, ttft_ms)) = app.live_stream_metrics() {
+            if tok_s > 0.0 {
+                format!("{tok_s:.1} tok/s · {deltas} chunks · TTFT {ttft_ms:.0}ms")
+            } else {
+                format!("{deltas} chunks · TTFT {ttft_ms:.0}ms")
+            }
+        } else if let Some(started) = app.turn_started_at {
+            format!("Prefilling prompt ({:.1}s)...", started.elapsed().as_secs_f64())
+        } else {
+            "SharedScheduler + CoVe".into()
+        };
         let mut live_card = panel_card().flex().flex_col().gap_2().child(
             div()
                 .flex()
@@ -187,7 +238,7 @@ pub fn render_chat_view(app: &ClaraApp, cx: &mut Context<ClaraApp>) -> AnyElemen
                     div()
                         .text_xs()
                         .text_color(c(TEXT_MUTED))
-                        .child("SharedScheduler + CoVe"),
+                        .child(live_right),
                 ),
         );
         if !app.streaming_reasoning.is_empty() {
@@ -248,12 +299,24 @@ pub fn render_chat_view(app: &ClaraApp, cx: &mut Context<ClaraApp>) -> AnyElemen
                     div()
                         .text_xs()
                         .text_color(c(TEXT_MUTED))
-                        .child(format!(
-                            "claims={}, elapsed={}ms, dispatches={}",
-                            report.claims.len(),
-                            report.elapsed_ms,
-                            app.ui_state.total_scheduler_dispatches
-                        )),
+                        .child(match app.last_turn_stats {
+                            Some(ref s) => format!(
+                                "claims={}, elapsed={}ms, dispatches={}, {:.1} tok/s ({}→{} tok, TTFT {:.0}ms)",
+                                report.claims.len(),
+                                report.elapsed_ms,
+                                app.ui_state.total_scheduler_dispatches,
+                                s.decode_tok_s,
+                                s.prompt_tokens,
+                                s.completion_tokens,
+                                s.ttft_ms
+                            ),
+                            None => format!(
+                                "claims={}, elapsed={}ms, dispatches={}",
+                                report.claims.len(),
+                                report.elapsed_ms,
+                                app.ui_state.total_scheduler_dispatches
+                            ),
+                        }),
                 ),
         );
     }

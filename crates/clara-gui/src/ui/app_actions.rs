@@ -1,9 +1,9 @@
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use clara_soul::adapter::SoulEventKind;
-use clara_soul::memory::MemoryScope;
+use clara_soul::memory::{MemoryScope, TurnStatus};
 use clara_soul::profiling::detect_host_profiling_tools;
 use gpui::Context;
 
@@ -32,6 +32,7 @@ impl ClaraApp {
         match self.runtime.create_session(&new_id, None) {
             Ok(()) => {
                 self.active_session_id = new_id;
+                self.turn_stats_by_seq.clear();
                 self.sync_from_runtime();
                 self.status_banner = format!("Created session {}", self.active_session_id);
             }
@@ -45,6 +46,7 @@ impl ClaraApp {
             return;
         }
         self.active_session_id = session_id;
+        self.turn_stats_by_seq.clear();
         self.turns = self
             .runtime
             .load_session_turns(&self.active_session_id, 100)
@@ -84,11 +86,16 @@ impl ClaraApp {
         self.streaming_text.clear();
         self.streaming_reasoning.clear();
         self.streaming_draft_replaced = None;
-        self.status_banner = "Streaming response...".into();
+        self.turn_started_at = Some(Instant::now());
+        self.first_token_at = None;
+        self.stream_delta_count = 0;
+        self.status_banner = "Prefilling / streaming response...".into();
         cx.notify();
 
         cx.spawn(async move |this, cx| {
+            let mut ticks = 0u64;
             loop {
+                ticks = ticks.wrapping_add(1);
                 let mut done = false;
                 let mut batch = Vec::new();
                 while let Ok(item) = rx.try_recv() {
@@ -99,7 +106,11 @@ impl ClaraApp {
                         for item in batch {
                             match item {
                                 TurnStreamUpdate::Event(ev) => match ev.kind {
-                                    SoulEventKind::TextDelta(d) => app.streaming_text.push_str(&d),
+                                    SoulEventKind::TextDelta(d) => {
+                                        app.first_token_at.get_or_insert_with(Instant::now);
+                                        app.stream_delta_count += 1;
+                                        app.streaming_text.push_str(&d);
+                                    }
                                     SoulEventKind::ReasoningMeta(r) => {
                                         if !app.streaming_reasoning.is_empty() {
                                             app.streaming_reasoning.push_str(" | ");
@@ -117,25 +128,51 @@ impl ClaraApp {
                                 },
                                 TurnStreamUpdate::Finished(res) => {
                                     app.in_flight_cancel = None;
+                                    app.turn_started_at = None;
+                                    app.first_token_at = None;
+                                    app.stream_delta_count = 0;
                                     app.streaming_text.clear();
                                     app.streaming_reasoning.clear();
                                     app.streaming_draft_replaced = None;
+                                    app.sync_from_runtime();
                                     match *res {
                                         Ok(outcome) => {
+                                            let stats = outcome.throughput;
+                                            app.last_turn_stats = Some(stats.clone());
+                                            if let Some(last_assistant) = app
+                                                .turns
+                                                .iter()
+                                                .rev()
+                                                .find(|t| t.status == TurnStatus::AcceptedAssistant)
+                                            {
+                                                app.turn_stats_by_seq
+                                                    .insert(last_assistant.seq, stats.clone());
+                                            }
                                             app.status_banner = format!(
-                                                "Turn finished ({})",
-                                                outcome.evidence_report.overall_status
+                                                "Turn finished ({:.1} tok/s, {} tok, TTFT {:.0}ms)",
+                                                stats.decode_tok_s,
+                                                stats.completion_tokens,
+                                                stats.ttft_ms
                                             );
                                         }
                                         Err(err) => {
                                             app.status_banner = format!("Turn failed: {err}");
                                         }
                                     }
-                                    app.sync_from_runtime();
                                     app.chat_scroll.scroll_to_bottom();
                                     done = true;
                                 }
                             }
+                        }
+                        cx.notify();
+                    });
+                } else if ticks.is_multiple_of(16) {
+                    let _ = this.update(cx, |app, cx| {
+                        if let Some((tok_s, deltas, _)) = app.live_stream_metrics()
+                            && tok_s > 0.0
+                        {
+                            app.status_banner =
+                                format!("Streaming ({tok_s:.1} tok/s, {deltas} chunks)...");
                         }
                         cx.notify();
                     });
@@ -268,14 +305,29 @@ impl ClaraApp {
             next.max_output_tokens = tok;
         }
 
-        match self.runtime.reconnect_backend(next) {
-            Ok(desc) => {
-                self.sync_from_runtime();
-                self.status_banner = format!("Connected: {} ({})", desc.kind, desc.detail);
-            }
-            Err(e) => self.status_banner = format!("Reconnect failed (kept active): {e}"),
-        }
+        let rt = Arc::clone(&self.runtime);
+        self.status_banner = "Loading backend weights...".into();
         cx.notify();
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move { rt.reconnect_backend(next) })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                match res {
+                    Ok(desc) => {
+                        app.sync_from_runtime();
+                        app.status_banner =
+                            format!("Connected: {} ({})", desc.kind, desc.detail);
+                    }
+                    Err(e) => {
+                        app.status_banner = format!("Reconnect failed (kept active): {e}");
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     pub fn reload_persona_from_disk(&mut self, cx: &mut Context<Self>) {
