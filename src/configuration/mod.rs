@@ -51,7 +51,7 @@ pub struct LlmConfig {
 impl Default for LlmConfig {
     fn default() -> Self {
         Self {
-            base_url: "http://127.0.0.1:11434/v1".to_string(),
+            base_url: "http://127.0.0.1:1234/v1".to_string(),
             model: "hermes-3-llama-3.1-8b".to_string(),
             context_size: 8192,
             temperature: 0.7,
@@ -124,18 +124,7 @@ impl AppConfig {
         let palace_dir = data_dir.join("palace");
         Self {
             data_dir,
-            llm: LlmConfig {
-                base_url: "http://127.0.0.1:11434/v1".to_string(),
-                model: "hermes-3-llama-3.1-8b".to_string(),
-                context_size: 8192,
-                temperature: 0.7,
-                top_p: 0.9,
-                repetition_penalty: 1.05,
-                max_tokens: 1024,
-                streaming: true,
-                request_timeout_secs: 60,
-                api_key_env: Some("CLARA_LLM_API_KEY".to_string()),
-            },
+            llm: LlmConfig::default(),
             memoria: MemoriaConfig {
                 mode: MemoriaDeploymentMode::SelfHosted,
                 base_url: "http://127.0.0.1:8100".to_string(),
