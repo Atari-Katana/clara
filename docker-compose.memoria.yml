@@ -1,0 +1,37 @@
+# Self-hosted MatrixOrigin Memoria + MatrixOne deployment for Clara
+# Usage: docker compose -f docker-compose.memoria.yml up -d
+services:
+  matrixone:
+    image: matrixorigin/matrixone:latest
+    container_name: clara-matrixone
+    ports:
+      - "6001:6001"
+    volumes:
+      - matrixone_data:/mo-data
+    healthcheck:
+      test: ["CMD-SHELL", "nc -z 127.0.0.1 6001 || exit 1"]
+      interval: 5s
+      timeout: 5s
+      retries: 15
+
+  memoria:
+    image: ghcr.io/matrixorigin/memoria:latest
+    container_name: clara-memoria
+    depends_on:
+      matrixone:
+        condition: service_healthy
+    ports:
+      - "8100:8100"
+    environment:
+      DATABASE_URL: "mysql://root:111@matrixone:6001/memoria"
+      MEMORIA_PORT: "8100"
+      MEMORIA_MASTER_KEY: "${CLARA_MEMORIA_API_KEY:-clara-local-dev-key}"
+    command: ["serve"]
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:8100/health || exit 1"]
+      interval: 5s
+      timeout: 5s
+      retries: 15
+
+volumes:
+  matrixone_data:

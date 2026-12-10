@@ -1,20 +1,61 @@
-[workspace]
-members = [
-    "crates/dreadnought",
-    "crates/dreadnought-core",
-    "crates/dreadnought-rotorquant",
-    "crates/dreadnought-spec",
-    "crates/clara-soul",
-    "crates/clara-gui",
-]
-resolver = "2"
-
-[workspace.package]
-edition = "2021"
-license = "MIT OR Apache-2.0"
+[package]
+name = "clara"
 version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+description = "Stateful multi-persona AI companion integrating Bhava, Palace-rs, Memoria, Parakeet STT, and Kokoro TTS"
+license = "GPL-3.0-only"
 
-[profile.profiling]
-inherits = "release"
-debug = "line-tables-only"
-strip = false
+[lib]
+name = "clara"
+path = "src/lib.rs"
+
+[[bin]]
+name = "clara"
+path = "src/main.rs"
+
+[dependencies]
+# Core Identity & Emotional Engine
+bhava = { version = "2.0.0", features = ["presets", "tracing"] }
+
+# Conversational & Autobiographical Memory
+palace-rs = { version = "0.20.16", default-features = false }
+
+# Local Speech-to-Text (NVIDIA Parakeet via ONNX Runtime 2.0.0-rc.11)
+parakeet-rs = "=0.3.3"
+
+# Local Text-to-Speech (Kokoro-82M via ONNX Runtime 2.0.0-rc.11)
+kokoro-micro = "1.3.0"
+
+# Transactional Local Storage
+rusqlite = { version = "0.43", features = ["bundled", "hooks", "backup"] }
+
+# Desktop UI (pinned to rustc 1.92-compatible versions)
+eframe = "=0.35.0"
+egui = "=0.35.0"
+egui_plot = "=0.36.0"
+
+# Async Runtime & HTTP/SSE
+tokio = { version = "1", features = ["full"] }
+reqwest = { version = "0.13", default-features = false, features = ["json", "stream", "native-tls"] }
+futures = "0.3"
+async-trait = "0.1"
+
+# Serialization, Errors, Logging, Utilities
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "0.8"
+uuid = { version = "1", features = ["v4", "v5", "serde"] }
+chrono = { version = "0.4", features = ["serde"] }
+thiserror = "2"
+anyhow = "1"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+directories = "6"
+sha2 = "0.10"
+hound = "3.5"
+
+[dev-dependencies]
+axum = "0.8"
+tempfile = "3"
+tokio-stream = "0.1"

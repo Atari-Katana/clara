@@ -1,7 +1,0 @@
-[package]
-name = "dreadnought-rotorquant"
-version.workspace = true
-edition.workspace = true
-description = "Data-oblivious RotorQuant KV-cache compression (PlanarQuant 2D & IsoQuant 4D) for Dreadnought"
-
-[dependencies]
